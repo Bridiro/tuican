@@ -21,18 +21,31 @@ pub enum DetailRow {
     Blank,
 }
 
+/// What the overlay shows, by identity rather than cursor position, so it can
+/// be rebuilt on every frame and follow the traffic instead of freezing it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    Message(String),
+    /// An `RxTable` key, which survives new ids being inserted above it.
+    Rx(u32),
+    Cyclic(String),
+    Rule(usize),
+}
+
 pub struct Detail {
     pub title: String,
     pub rows: Vec<DetailRow>,
     pub scroll: usize,
+    pub target: Target,
 }
 
 impl Detail {
-    fn new(title: impl Into<String>, rows: Vec<DetailRow>) -> Self {
+    fn new(title: impl Into<String>, target: Target, rows: Vec<DetailRow>) -> Self {
         Self {
             title: title.into(),
             rows,
             scroll: 0,
+            target,
         }
     }
 }
@@ -40,20 +53,47 @@ impl Detail {
 impl App {
     /// Open the overlay on whatever the focused pane has under its cursor.
     pub(super) fn inspect(&mut self) {
-        let detail = match self.pane {
-            Pane::Messages | Pane::Signals => self.message_detail(),
-            Pane::Rx => self.rx_detail(),
-            Pane::Cyclic => self.cyclic_detail(),
-            Pane::Rules => self.rule_detail(),
+        let target = match self.pane {
+            Pane::Messages | Pane::Signals => self
+                .current_message()
+                .map(|m| Target::Message(m.name.clone())),
+            Pane::Rx => self
+                .visible_rx()
+                .get(self.rx_index)
+                .map(|r| Target::Rx(canid::key(r.id))),
+            Pane::Cyclic => self.selected_cyclic().map(Target::Cyclic),
+            Pane::Rules => (self.rules_index < self.rules.rules.len())
+                .then_some(Target::Rule(self.rules_index)),
         };
-        match detail {
+        match target.and_then(|t| self.build_detail(t)) {
             Some(d) => self.mode = Mode::Detail(d),
             None => self.status = "nothing under the cursor to show".into(),
         }
     }
 
-    fn rx_detail(&self) -> Option<Detail> {
-        let row = self.rx.row(self.rx_index)?;
+    /// Rebuild the open overlay from live state, keeping its scroll. Called
+    /// once per frame; if what it showed has gone (receive table cleared, rule
+    /// deleted) the last content stays up rather than vanishing under the user.
+    pub fn refresh_detail(&mut self) {
+        let Mode::Detail(d) = &self.mode else { return };
+        let (target, scroll) = (d.target.clone(), d.scroll);
+        if let Some(mut fresh) = self.build_detail(target) {
+            fresh.scroll = scroll;
+            self.mode = Mode::Detail(fresh);
+        }
+    }
+
+    fn build_detail(&self, target: Target) -> Option<Detail> {
+        match target {
+            Target::Message(name) => self.message_detail(&name),
+            Target::Rx(key) => self.rx_detail(key),
+            Target::Cyclic(name) => self.cyclic_detail(name),
+            Target::Rule(i) => self.rule_detail(i),
+        }
+    }
+
+    fn rx_detail(&self, key: u32) -> Option<Detail> {
+        let row = self.rx.get(key)?;
         let mut rows = vec![
             DetailRow::Heading(format!("{}  {}", row.name, canid::display(row.id))),
             DetailRow::Blank,
@@ -73,6 +113,10 @@ impl App {
             "data".into(),
             format!("{} · {} bytes", row.data.hex(), row.data.len()),
         ));
+        if row.fd {
+            let brs = if row.brs { ", bit rate switch" } else { "" };
+            rows.push(DetailRow::Pair("format".into(), format!("CAN FD{brs}")));
+        }
         rows.push(DetailRow::Blank);
 
         match self.db.by_id(row.id) {
@@ -89,11 +133,10 @@ impl App {
                 "this id is not in the loaded DBC, so only the raw bytes are known".into(),
             )),
         }
-        Some(Detail::new("received message", rows))
+        Some(Detail::new("received message", Target::Rx(key), rows))
     }
 
-    fn cyclic_detail(&self) -> Option<Detail> {
-        let name = self.selected_cyclic()?;
+    fn cyclic_detail(&self, name: String) -> Option<Detail> {
         let entry = self.cyclic.get(&name)?;
         let sent = self
             .stats
@@ -124,11 +167,11 @@ impl App {
                 rows.push(DetailRow::Pair(d.name, d.text));
             }
         }
-        Some(Detail::new("periodic send", rows))
+        Some(Detail::new("periodic send", Target::Cyclic(name), rows))
     }
 
-    fn rule_detail(&self) -> Option<Detail> {
-        let rule = self.rules.rules.get(self.rules_index)?;
+    fn rule_detail(&self, index: usize) -> Option<Detail> {
+        let rule = self.rules.rules.get(index)?;
         let state = if rule.warning.is_some() {
             "needs attention"
         } else if !rule.enabled {
@@ -164,11 +207,11 @@ impl App {
         for a in &rule.then {
             rows.push(DetailRow::Text(format!("  {}", a.describe())));
         }
-        Some(Detail::new("rule", rows))
+        Some(Detail::new("rule", Target::Rule(index), rows))
     }
 
-    fn message_detail(&self) -> Option<Detail> {
-        let msg = self.current_message()?;
+    fn message_detail(&self, name: &str) -> Option<Detail> {
+        let msg = self.db.messages.iter().find(|m| m.name == name)?;
         let values = self.values_of(&msg.name);
         let active: Vec<&str> = mux::active_signals(msg, &values)
             .iter()
@@ -205,7 +248,7 @@ impl App {
             }
             rows.push(DetailRow::Pair(sig.name.clone(), line));
         }
-        Some(Detail::new("message", rows))
+        Some(Detail::new("message", Target::Message(name.into()), rows))
     }
 
     pub(super) fn update_detail(&mut self, action: Action) {
@@ -221,6 +264,9 @@ impl App {
             }
             Action::Home => detail.scroll = 0,
             Action::End => detail.scroll = usize::MAX,
+            // Mouse motion and clicks arrive as `None` on terminals that report
+            // every movement; they must not count as "any other key".
+            Action::None => {}
             // Anything else closes it, so it never traps the keyboard.
             _ => self.mode = Mode::Normal,
         }
@@ -276,11 +322,7 @@ mod tests {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut app = App::new(tx, Config::default());
         app.db = Arc::new(db);
-        let frame = Frame {
-            id,
-            data: crate::transport::Payload::new(&[1, 2, 3, 4, 5, 6]),
-            echo: false,
-        };
+        let frame = Frame::new(id, crate::transport::Payload::new(&[1, 2, 3, 4, 5, 6]));
         app.rx.record(&frame, Instant::now(), &app.db);
         app.pane = Pane::Rx;
 
@@ -307,8 +349,44 @@ mod tests {
     fn any_ordinary_key_closes_the_overlay() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut app = App::new(tx, Config::default());
-        app.mode = Mode::Detail(Detail::new("x", vec![DetailRow::Text("y".into())]));
+        app.mode = Mode::Detail(Detail::new(
+            "x",
+            Target::Rule(0),
+            vec![DetailRow::Text("y".into())],
+        ));
+        app.update_detail(Action::None);
+        assert!(
+            matches!(app.mode, Mode::Detail(_)),
+            "mouse motion must not close it"
+        );
         app.update_detail(Action::Cancel);
         assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    /// The overlay follows the traffic rather than freezing what was there
+    /// when it opened.
+    #[test]
+    fn an_open_overlay_updates_as_frames_arrive() {
+        let id = canid::make(0x7AB, false).unwrap();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut app = App::new(tx, Config::default());
+        let frame = |b: u8| Frame::new(id, crate::transport::Payload::new(&[b]));
+        app.rx.record(&frame(0x11), Instant::now(), &app.db);
+        app.pane = Pane::Rx;
+        app.inspect();
+        app.rx.record(&frame(0x22), Instant::now(), &app.db);
+        app.refresh_detail();
+
+        let Mode::Detail(detail) = &app.mode else {
+            panic!("overlay closed");
+        };
+        let data = detail.rows.iter().find_map(|r| match r {
+            DetailRow::Pair(l, v) if l == "data" => Some(v.clone()),
+            _ => None,
+        });
+        assert!(
+            data.is_some_and(|d| d.starts_with("22")),
+            "stale bytes shown"
+        );
     }
 }

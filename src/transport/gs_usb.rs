@@ -7,12 +7,17 @@
 //! prefer SocketCAN there when it is available.
 //!
 //! Protocol per the mainline `gs_usb` driver and the candleLight firmware.
+//!
+//! Only one process can claim a USB interface, yet one adapter may carry
+//! several CAN channels. So the instance that opens the device owns it and
+//! shares the other channels over a Unix socket (see [`super::share`]); a
+//! second instance asking for another channel becomes a client of the first.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusb::{DeviceHandle, GlobalContext};
 
-use super::{Frame, Payload, Transport, TransportError};
+use super::{Frame, Payload, Transport, TransportError, dlc_to_len, len_to_dlc};
 use crate::canid;
 
 // Vendor control requests.
@@ -20,6 +25,17 @@ const BREQ_HOST_FORMAT: u8 = 0;
 const BREQ_BITTIMING: u8 = 1;
 const BREQ_MODE: u8 = 2;
 const BREQ_BT_CONST: u8 = 4;
+const BREQ_DEVICE_CONFIG: u8 = 5;
+const BREQ_DATA_BITTIMING: u8 = 10;
+const BREQ_BT_CONST_EXT: u8 = 11;
+
+// Feature bits from BT_CONST, which are also the mode flags that enable them.
+const FEATURE_FD: u32 = 1 << 8;
+const FEATURE_BT_CONST_EXT: u32 = 1 << 10;
+
+// `gs_host_frame.flags`.
+const FLAG_FD: u8 = 1 << 1;
+const FLAG_BRS: u8 = 1 << 2;
 
 const RT_OUT: u8 = 0x41; // host->device, vendor, interface
 const RT_IN: u8 = 0xC1; // device->host, vendor, interface
@@ -32,7 +48,9 @@ const EP_OUT: u8 = 0x02;
 
 const HOST_MAGIC: u32 = 0x0000_BEEF; // byte-order probe the firmware expects
 const ECHO_NONE: u32 = 0xFFFF_FFFF; // echo_id of a genuinely received frame
-const HOST_FRAME_LEN: usize = 20;
+const HEADER_LEN: usize = 12;
+const CLASSIC_FRAME_LEN: usize = HEADER_LEN + 8;
+const FD_FRAME_LEN: usize = HEADER_LEN + 64;
 const CAN_EFF_FLAG: u32 = 0x8000_0000;
 const CAN_RTR_FLAG: u32 = 0x4000_0000;
 const CAN_ERR_FLAG: u32 = 0x2000_0000;
@@ -74,19 +92,20 @@ pub struct BtConst {
 }
 
 impl BtConst {
-    fn parse(b: &[u8; 40]) -> Self {
+    /// The clock is at byte 4. Nominal limits start at byte 8; in the extended
+    /// reply the data-phase ones follow at byte 40, in the same order.
+    fn parse(b: &[u8], at: usize) -> Self {
         let w = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
         Self {
-            // b[0..4] is the feature bitmap; we do not gate on it yet.
             fclk_can: w(4),
-            tseg1_min: w(8),
-            tseg1_max: w(12),
-            tseg2_min: w(16),
-            tseg2_max: w(20),
-            sjw_max: w(24),
-            brp_min: w(28),
-            brp_max: w(32),
-            brp_inc: w(36).max(1),
+            tseg1_min: w(at),
+            tseg1_max: w(at + 4),
+            tseg2_min: w(at + 8),
+            tseg2_max: w(at + 12),
+            sjw_max: w(at + 16),
+            brp_min: w(at + 20),
+            brp_max: w(at + 24),
+            brp_inc: w(at + 28).max(1),
         }
     }
 }
@@ -179,12 +198,90 @@ impl BitTiming {
     }
 }
 
+/// Open a channel: as the owner of the USB device, or, when another instance
+/// already owns it, as a client of that instance.
+pub fn open(
+    bus: u8,
+    address: u8,
+    vid: u16,
+    pid: u16,
+    channel: u8,
+    bitrate: u32,
+    data_bitrate: Option<u32>,
+) -> Result<Box<dyn Transport>, TransportError> {
+    #[cfg(unix)]
+    if let Some(client) =
+        super::share::Client::connect(bus, address, vid, pid, channel, bitrate, data_bitrate)?
+    {
+        return Ok(Box::new(client));
+    }
+    Ok(Box::new(GsUsb::open(
+        bus,
+        address,
+        vid,
+        pid,
+        channel,
+        bitrate,
+        data_bitrate,
+    )?))
+}
+
+/// How many CAN channels an adapter has, asking the device or, when another
+/// instance owns it, that instance. Discovery only: `None` means unknown.
+pub fn channel_count(device: &rusb::Device<GlobalContext>) -> Option<u8> {
+    let from_usb = device.open().ok().and_then(|h| read_channel_count(&h).ok());
+    #[cfg(unix)]
+    let from_usb = from_usb.or_else(|| {
+        let desc = device.device_descriptor().ok()?;
+        super::share::channel_count(
+            device.bus_number(),
+            device.address(),
+            desc.vendor_id(),
+            desc.product_id(),
+        )
+    });
+    from_usb
+}
+
+/// On Linux, a device the kernel's gs_usb driver holds is already a SocketCAN
+/// interface per channel; taking it over would cut off everyone using those.
+pub fn kernel_owned(device: &rusb::Device<GlobalContext>) -> bool {
+    cfg!(target_os = "linux")
+        && device
+            .open()
+            .ok()
+            .and_then(|h| h.kernel_driver_active(0).ok())
+            .unwrap_or(false)
+}
+
+fn read_channel_count(handle: &DeviceHandle<GlobalContext>) -> Result<u8, TransportError> {
+    let mut cfg = [0u8; 12];
+    handle
+        .read_control(RT_IN, BREQ_DEVICE_CONFIG, 1, 0, &mut cfg, CTRL_TIMEOUT)
+        .map_err(usb_err)?;
+    Ok(cfg[3].saturating_add(1)) // `icount` is the highest channel index
+}
+
+/// Per-channel state the owner keeps.
+#[derive(Clone, Copy, Default)]
+struct Channel {
+    started: bool,
+    /// FD mode changes the size of every frame sent on the channel.
+    fd: bool,
+}
+
 pub struct GsUsb {
     handle: DeviceHandle<GlobalContext>,
     name: String,
+    channel: u8,
     bitrate: u32,
+    data_bitrate: Option<u32>,
+    channels: Vec<Channel>,
     /// Incremented per send, purely so the echo is recognisable in a log.
     echo_seq: u32,
+    /// Other instances using the other channels of this adapter.
+    #[cfg(unix)]
+    host: Option<super::share::Host>,
 }
 
 impl GsUsb {
@@ -193,7 +290,9 @@ impl GsUsb {
         address: u8,
         vid: u16,
         pid: u16,
+        channel: u8,
         bitrate: u32,
+        data_bitrate: Option<u32>,
     ) -> Result<Self, TransportError> {
         // Match on vendor/product, preferring the exact slot we were given.
         // A board that has just been reset comes back at a different address,
@@ -225,19 +324,8 @@ impl GsUsb {
             .and_then(|d| handle.read_product_string_ascii(&d).ok())
             .unwrap_or_else(|| describe_ids(vid, pid));
 
-        let mut me = Self {
-            handle,
-            name,
-            bitrate,
-            echo_seq: 0,
-        };
-        me.configure(bitrate)?;
-        Ok(me)
-    }
-
-    fn configure(&mut self, bitrate: u32) -> Result<(), TransportError> {
         // 1. Tell the firmware our byte order.
-        self.handle
+        handle
             .write_control(
                 RT_OUT,
                 BREQ_HOST_FORMAT,
@@ -247,59 +335,155 @@ impl GsUsb {
                 CTRL_TIMEOUT,
             )
             .map_err(usb_err)?;
+        let count = read_channel_count(&handle).unwrap_or(1);
+        if channel >= count {
+            return Err(TransportError::NotFound(format!(
+                "{name} has no channel {channel} ({count} channel{})",
+                if count == 1 { "" } else { "s" }
+            )));
+        }
 
-        // 2. Ask what it can do, and solve for the requested bitrate.
+        let mut me = Self {
+            handle,
+            name,
+            channel,
+            bitrate,
+            data_bitrate,
+            channels: vec![Channel::default(); count as usize],
+            echo_seq: 0,
+            #[cfg(unix)]
+            host: None,
+        };
+        me.start_channel(channel, bitrate, data_bitrate)?;
+        #[cfg(unix)]
+        if count > 1 {
+            // Sharing is a convenience: failing to offer it must not fail the
+            // connection we were asked for.
+            me.host =
+                super::share::Host::bind(device.bus_number(), device.address(), vid, pid, count)
+                    .inspect_err(|e| tracing::warn!(error = %e, "cannot share the adapter"))
+                    .ok();
+        }
+        Ok(me)
+    }
+
+    /// Bit timing, optional data-phase timing, then start. Each channel of the
+    /// device has its own.
+    fn start_channel(
+        &mut self,
+        ch: u8,
+        bitrate: u32,
+        data_bitrate: Option<u32>,
+    ) -> Result<(), TransportError> {
+        let wvalue = ch as u16;
         let mut raw = [0u8; 40];
         self.handle
-            .read_control(RT_IN, BREQ_BT_CONST, 0, 0, &mut raw, CTRL_TIMEOUT)
+            .read_control(RT_IN, BREQ_BT_CONST, wvalue, 0, &mut raw, CTRL_TIMEOUT)
             .map_err(usb_err)?;
-        let bt = BtConst::parse(&raw);
+        let features = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let bt = BtConst::parse(&raw, 8);
         let timing = BitTiming::solve(&bt, bitrate).ok_or(TransportError::Bitrate(bitrate))?;
-        tracing::info!(?bt, ?timing, bitrate, "gs_usb bit timing");
+        tracing::info!(?bt, ?timing, bitrate, ch, "gs_usb bit timing");
         self.handle
             .write_control(
                 RT_OUT,
                 BREQ_BITTIMING,
-                0,
+                wvalue,
                 0,
                 &timing.to_le_bytes(),
                 CTRL_TIMEOUT,
             )
             .map_err(usb_err)?;
 
-        // 3. Go.
-        self.set_mode(MODE_START)
+        let mut flags = 0;
+        if let Some(rate) = data_bitrate {
+            if features & FEATURE_FD == 0 {
+                return Err(TransportError::Other(format!(
+                    "{} does not do CAN FD; pick classic CAN",
+                    self.name
+                )));
+            }
+            // Firmware without the extended reply uses one set of limits for
+            // both phases.
+            let dbt = if features & FEATURE_BT_CONST_EXT != 0 {
+                let mut ext = [0u8; 72];
+                self.handle
+                    .read_control(RT_IN, BREQ_BT_CONST_EXT, wvalue, 0, &mut ext, CTRL_TIMEOUT)
+                    .map_err(usb_err)?;
+                BtConst::parse(&ext, 40)
+            } else {
+                bt
+            };
+            let data = BitTiming::solve(&dbt, rate).ok_or(TransportError::Bitrate(rate))?;
+            tracing::info!(?dbt, ?data, rate, ch, "gs_usb data bit timing");
+            self.handle
+                .write_control(
+                    RT_OUT,
+                    BREQ_DATA_BITTIMING,
+                    wvalue,
+                    0,
+                    &data.to_le_bytes(),
+                    CTRL_TIMEOUT,
+                )
+                .map_err(usb_err)?;
+            flags |= FEATURE_FD;
+        }
+
+        self.set_mode(ch, MODE_START, flags)?;
+        self.channels[ch as usize] = Channel {
+            started: true,
+            fd: data_bitrate.is_some(),
+        };
+        Ok(())
     }
 
-    fn set_mode(&self, mode: u32) -> Result<(), TransportError> {
+    fn set_mode(&self, ch: u8, mode: u32, flags: u32) -> Result<(), TransportError> {
         let mut payload = [0u8; 8];
-        payload[..4].copy_from_slice(&mode.to_le_bytes()); // flags stay zero: classic CAN
+        payload[..4].copy_from_slice(&mode.to_le_bytes());
+        payload[4..].copy_from_slice(&flags.to_le_bytes());
         self.handle
-            .write_control(RT_OUT, BREQ_MODE, 0, 0, &payload, CTRL_TIMEOUT)
+            .write_control(RT_OUT, BREQ_MODE, ch as u16, 0, &payload, CTRL_TIMEOUT)
             .map_err(usb_err)?;
         Ok(())
     }
-}
 
-impl Transport for GsUsb {
-    fn send(&mut self, frame: &Frame) -> Result<(), TransportError> {
-        if frame.data.len() > 8 {
+    fn stop_channel(&mut self, ch: u8) {
+        if let Some(c) = self.channels.get_mut(ch as usize)
+            && c.started
+        {
+            c.started = false;
+            let _ = self.set_mode(ch, MODE_RESET, 0);
+        }
+    }
+
+    fn send_on(&mut self, ch: u8, frame: &Frame) -> Result<(), TransportError> {
+        let fd_mode = self.channels.get(ch as usize).is_some_and(|c| c.fd);
+        if frame.fd && !fd_mode {
             return Err(TransportError::Other(
-                "classic CAN carries at most 8 bytes".into(),
+                "a frame over 8 bytes needs CAN FD; reconnect with a data bitrate".into(),
             ));
         }
         self.echo_seq = self.echo_seq.wrapping_add(1) & 0x00FF_FFFF;
 
-        let mut buf = [0u8; HOST_FRAME_LEN];
+        let mut buf = [0u8; FD_FRAME_LEN];
         buf[0..4].copy_from_slice(&self.echo_seq.to_le_bytes());
         buf[4..8].copy_from_slice(&packed_id(frame.id).to_le_bytes());
-        buf[8] = frame.data.len() as u8; // can_dlc
-        buf[9] = 0; // channel
-        buf[12..12 + frame.data.len()].copy_from_slice(&frame.data);
+        buf[8] = len_to_dlc(frame.data.len());
+        buf[9] = ch;
+        if frame.fd {
+            buf[10] = FLAG_FD | if frame.brs { FLAG_BRS } else { 0 };
+        }
+        buf[HEADER_LEN..HEADER_LEN + frame.data.len()].copy_from_slice(&frame.data);
+        // A channel in FD mode takes full-size frames, even for classic ones.
+        let len = if fd_mode {
+            FD_FRAME_LEN
+        } else {
+            CLASSIC_FRAME_LEN
+        };
 
         match self
             .handle
-            .write_bulk(EP_OUT, &buf, Duration::from_millis(500))
+            .write_bulk(EP_OUT, &buf[..len], Duration::from_millis(500))
         {
             Ok(_) => Ok(()),
             Err(rusb::Error::NoDevice) => Err(TransportError::Disconnected),
@@ -307,28 +491,110 @@ impl Transport for GsUsb {
         }
     }
 
+    /// Serve the instances sharing this adapter: new connections, channel
+    /// requests, frames they want sent, and channels they let go of.
+    #[cfg(unix)]
+    fn serve(&mut self) {
+        let Some(mut host) = self.host.take() else {
+            return;
+        };
+        for req in host.poll() {
+            use super::share::Request;
+            match req {
+                Request::Open {
+                    client,
+                    channel,
+                    bitrate,
+                    data_bitrate,
+                } => {
+                    let taken = channel == self.channel || host.channel_taken(channel, client);
+                    let result = if channel as usize >= self.channels.len() {
+                        Err(format!("this adapter has no channel {channel}"))
+                    } else if taken {
+                        Err(format!("channel {channel} is in use by another tuican"))
+                    } else {
+                        self.start_channel(channel, bitrate, data_bitrate)
+                            .map_err(|e| e.to_string())
+                    };
+                    let who = format!(
+                        "{} ch{channel} @ {} (shared)",
+                        self.name,
+                        crate::fmt_rates(bitrate, data_bitrate)
+                    );
+                    host.reply_open(client, result.map(|()| who));
+                }
+                Request::Send { channel, frame } => {
+                    if let Err(e) = self.send_on(channel, &frame) {
+                        tracing::debug!(error = %e, channel, "shared send failed");
+                    }
+                }
+                Request::Closed { channel } => self.stop_channel(channel),
+            }
+        }
+        self.host = Some(host);
+    }
+}
+
+impl Transport for GsUsb {
+    fn send(&mut self, frame: &Frame) -> Result<(), TransportError> {
+        self.send_on(self.channel, frame)
+    }
+
     fn recv(&mut self, timeout: Duration) -> Result<Option<Frame>, TransportError> {
         // libusb reads a zero timeout as "block forever"; never let that through.
-        let timeout = timeout.max(Duration::from_millis(1));
-        let mut buf = [0u8; 32]; // room for the optional hardware timestamp
-        match self.handle.read_bulk(EP_IN, &mut buf, timeout) {
-            Ok(n) if n >= HOST_FRAME_LEN => Ok(parse_host_frame(&buf)),
-            Ok(_) => Ok(None),
-            Err(rusb::Error::Timeout) => Ok(None),
-            Err(rusb::Error::NoDevice) => Err(TransportError::Disconnected),
-            Err(e) => Err(usb_err(e)),
+        let deadline = Instant::now() + timeout.max(Duration::from_millis(1));
+        loop {
+            #[cfg(unix)]
+            self.serve();
+            let left = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
+            let mut buf = [0u8; FD_FRAME_LEN + 4]; // room for a hardware timestamp
+            let n = match self.handle.read_bulk(EP_IN, &mut buf, left) {
+                Ok(n) => n,
+                Err(rusb::Error::Timeout) => return Ok(None),
+                Err(rusb::Error::NoDevice) => return Err(TransportError::Disconnected),
+                Err(e) => return Err(usb_err(e)),
+            };
+            match parse_host_frame(&buf[..n]) {
+                Some((ch, frame)) if ch == self.channel => return Ok(Some(frame)),
+                // Another channel's traffic belongs to whoever opened it.
+                #[cfg(unix)]
+                Some((ch, frame)) => {
+                    if let Some(host) = self.host.as_mut() {
+                        host.deliver(ch, &frame);
+                    }
+                }
+                _ => {}
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
         }
     }
 
     fn describe(&self) -> String {
-        format!("{} @ {}", self.name, crate::fmt_bitrate(self.bitrate))
+        let ch = if self.channels.len() > 1 {
+            format!(" ch{}", self.channel)
+        } else {
+            String::new()
+        };
+        format!(
+            "{}{ch} @ {}",
+            self.name,
+            crate::fmt_rates(self.bitrate, self.data_bitrate)
+        )
     }
 }
 
 impl Drop for GsUsb {
     fn drop(&mut self) {
-        // Leave the adapter off the bus; otherwise it keeps ACKing after we exit.
-        let _ = self.set_mode(MODE_RESET);
+        // Leave the adapter off the bus; otherwise it keeps ACKing after we
+        // exit. Shared channels go too: their clients see the link drop, and
+        // their retry makes one of them the new owner.
+        for ch in 0..self.channels.len() as u8 {
+            self.stop_channel(ch);
+        }
         let _ = self.handle.release_interface(0);
     }
 }
@@ -342,24 +608,39 @@ fn packed_id(id: embedded_can::Id) -> u32 {
         }
 }
 
-fn parse_host_frame(b: &[u8]) -> Option<Frame> {
+/// The channel a frame arrived on, and the frame.
+fn parse_host_frame(b: &[u8]) -> Option<(u8, Frame)> {
+    if b.len() < HEADER_LEN {
+        return None;
+    }
     let echo_id = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
     let can_id = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
     if can_id & CAN_ERR_FLAG != 0 {
         return None; // error frames are surfaced through the bus, not the RX table
     }
-    let dlc = (b[8] as usize).min(8);
+    let (dlc, channel, flags) = (b[8], b[9], b[10]);
+    let fd = flags & FLAG_FD != 0;
+    let len = if fd {
+        dlc_to_len(dlc)
+    } else {
+        (dlc as usize).min(8)
+    };
     let id = canid::make(can_id & 0x1FFF_FFFF, can_id & CAN_EFF_FLAG != 0)?;
     let data = if can_id & CAN_RTR_FLAG != 0 {
         &[][..]
     } else {
-        &b[12..12 + dlc]
+        b.get(HEADER_LEN..HEADER_LEN + len)?
     };
-    Some(Frame {
-        id,
-        data: Payload::new(data),
-        echo: echo_id != ECHO_NONE,
-    })
+    Some((
+        channel,
+        Frame {
+            id,
+            data: Payload::new(data),
+            echo: echo_id != ECHO_NONE,
+            fd,
+            brs: flags & FLAG_BRS != 0,
+        },
+    ))
 }
 
 fn usb_err(e: rusb::Error) -> TransportError {
@@ -432,13 +713,14 @@ mod tests {
         b[8] = 2;
         b[12] = 0xAB;
         b[13] = 0xCD;
-        let f = parse_host_frame(&b).unwrap();
+        let (ch, f) = parse_host_frame(&b).unwrap();
+        assert_eq!(ch, 0);
         assert!(!f.echo);
         assert_eq!(&*f.data, &[0xAB, 0xCD]);
         assert_eq!(canid::raw(f.id), 0x123);
 
         b[0..4].copy_from_slice(&7u32.to_le_bytes());
-        assert!(parse_host_frame(&b).unwrap().echo);
+        assert!(parse_host_frame(&b).unwrap().1.echo);
     }
 
     #[test]
@@ -449,6 +731,41 @@ mod tests {
         let mut b = [0u8; 20];
         b[0..4].copy_from_slice(&ECHO_NONE.to_le_bytes());
         b[4..8].copy_from_slice(&packed.to_le_bytes());
-        assert_eq!(parse_host_frame(&b).unwrap().id, id);
+        assert_eq!(parse_host_frame(&b).unwrap().1.id, id);
+    }
+
+    #[test]
+    fn fd_frames_carry_their_length_flags_and_channel() {
+        let mut b = [0u8; FD_FRAME_LEN];
+        b[0..4].copy_from_slice(&ECHO_NONE.to_le_bytes());
+        b[4..8].copy_from_slice(&0x456u32.to_le_bytes());
+        b[8] = 13; // DLC 13 is 32 bytes
+        b[9] = 1;
+        b[10] = FLAG_FD | FLAG_BRS;
+        b[HEADER_LEN + 31] = 0x5A;
+        let (ch, f) = parse_host_frame(&b).unwrap();
+        assert_eq!(ch, 1);
+        assert!(f.fd && f.brs);
+        assert_eq!(f.data.len(), 32);
+        assert_eq!(f.data[31], 0x5A);
+        // A short read must not be trusted for a length it cannot hold.
+        assert!(parse_host_frame(&b[..30]).is_none());
+    }
+
+    #[test]
+    fn the_data_phase_constants_are_read_from_the_extended_block() {
+        let mut ext = [0u8; 72];
+        let put = |b: &mut [u8], i: usize, v: u32| b[i..i + 4].copy_from_slice(&v.to_le_bytes());
+        put(&mut ext, 4, 80_000_000);
+        put(&mut ext, 8, 2); // nominal tseg1_min
+        put(&mut ext, 40, 1); // data tseg1_min
+        put(&mut ext, 44, 32);
+        put(&mut ext, 68, 1);
+        let nominal = BtConst::parse(&ext, 8);
+        let data = BtConst::parse(&ext, 40);
+        assert_eq!(nominal.tseg1_min, 2);
+        assert_eq!(data.tseg1_min, 1);
+        assert_eq!(data.tseg1_max, 32);
+        assert_eq!(data.fclk_can, 80_000_000, "the clock is shared");
     }
 }

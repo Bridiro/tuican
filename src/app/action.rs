@@ -89,10 +89,20 @@ pub enum Action {
     ToggleMouse,
     ToggleHelp,
     ToggleCyclicPanel,
-    /// Stop just the periodic send under the cursor.
-    StopSelectedCyclic,
+    /// Remove what is under the cursor: a periodic send, a rule, an editor row.
+    DeleteSelected,
     ToggleRulesPanel,
     ReloadRules,
+    /// Open the rule editor on a new rule, or on the selected one.
+    NewRule,
+    EditRule,
+    /// Start or stop writing every frame to a log file.
+    ToggleLog,
+    /// Plot the signal under the cursor, or pick from the message's signals.
+    Plot,
+    TogglePlot,
+    /// Widen (+1) or narrow (-1) the plot's time window.
+    PlotZoom(i32),
     /// Show the row under the cursor in full.
     Inspect,
 

@@ -101,21 +101,26 @@ to the terminal size, including stacking the panes when the window is narrow.
 | `ctrl-d` / `ctrl-u` | half page down / up |
 | `ctrl-f` / `ctrl-b` | page down / up |
 | `H` / `M` / `L` | top, middle, bottom of the screen |
-| `/` | filter messages by name or hex id |
+| `/` | filter messages by name or hex id; in the receive pane, search it (name, id or decoded text) |
 | `enter` | edit the selected signal, or act on the panel row |
 | `i` | show the row under the cursor in full, wrapped over as many lines as it needs |
 | `s` | send the selected message once |
 | `p` | start or stop sending it periodically |
-| `d` | stop the periodic send under the cursor |
+| `d` | stop the periodic send under the cursor; in the rules panel, delete the rule (press twice) |
 | `x` | stop every periodic send |
 | `r` | raw send, for example `4E5 11 22 33` |
 | `c` | clear the receive table |
+| `P` | plot the signal under the cursor, or pick from a message's signals |
+| `+` / `-` | plot: shorter / longer time window |
+| `a` / `e` | write a new rule / edit the selected one |
 | `F2` | mouse capture on/off (off restores terminal text selection) |
 | `F3` | load a different DBC, without dropping the link |
 | `F4` | connect to a different interface |
 | `F5` | cyclic panel: everything going out, with periods and counts |
 | `F6` | rules panel |
 | `F7` | reload the rules file |
+| `F8` | start or stop logging every frame to a `.log` file |
+| `F9` | show or hide the plot |
 | `?` | key help |
 | `q` | quit |
 
@@ -127,7 +132,9 @@ the pane. `i` opens the row under the cursor in full: every decoded signal on
 its own line with its unit and value name, the raw bytes, the observed rate. It
 works in every pane, so it also expands a rule into its conditions and actions,
 or a periodic send into the frame actually going out. `enter` does the same in
-the receive table, where there is nothing to edit.
+the receive table, where there is nothing to edit. The panel is live: it keeps
+following the row it was opened on as new frames arrive, the wheel scrolls it,
+and moving the mouse does not close it.
 
 ![a received message opened in full, showing every decoded signal](assets/inspect.svg)
 
@@ -174,19 +181,78 @@ pass `--rules FILE`. `F6` shows the panel, `enter` toggles a rule, `F7` reloads
 the file without restarting. A commented template is in
 [examples/demo.rules.toml](examples/demo.rules.toml).
 
+You do not have to write the file by hand. `a` opens a new rule and `e` the
+selected one in an editor: each condition and action is built from pickers
+listing the DBC's messages, signals and operators (type to narrow a long list),
+so a name can never be misspelt. Saving writes the rules file and reloads it.
+The file is rewritten in the style above, so comments in a hand-written file do
+not survive; the previous version is kept beside it as `tuican.rules.toml.bak`.
+`d` twice deletes the selected rule.
+
+## Plotting
+
+`P` on a signal in the signals pane plots it; `P` on a message, or on a row of
+the receive table, opens a list of its signals to tick. `F9` shows the plot
+under the receive table. Signals are grouped by unit, one chart per unit,
+stacked, so volts and degrees each keep a real y axis while sharing a time
+axis. `+` and `-` step the window between 1 s and 2 min; history is kept for the
+longest window, so zooming out shows what already happened. Only received
+traffic is plotted.
+
+## Logging and replay
+
+`F8` starts writing every frame, received and sent, to `tuican-<unix time>.log`
+in the working directory; `F8` again closes it. The header shows `REC` and the
+frame count while it runs. The format is the one `candump -l` writes, with the
+direction as a last field:
+
+```
+(1700000000.123456) can0 101#0118000000000000 R
+(1700000000.124001) can0 100#01 T
+(1700000000.200000) can0 18FF1234##1AABBCCDDEEFF00112233 R
+```
+
+Only raw frames are stored; decoding happens when you look at them. Every
+`.log` in the working directory is offered in the interface picker as
+`replay <file>`, which plays it back at its recorded pace as if it were a live
+bus, so the receive table, the plot and the rules all work on it. Or:
+`tuican --interface replay --channel session.log`.
+
 ## Adapters
 
 One is live at a time, and `F4` switches without restarting.
 
 | | |
 |---|---|
-| **gs_usb / candleLight** | Over libusb, so it works on macOS where there is no kernel driver. Pick a bitrate in the picker and tuican asks the device for its clock and solves the bit timing. |
+| **gs_usb / candleLight** | Over libusb, so it works on macOS where there is no kernel driver. Pick a bitrate in the picker and tuican asks the device for its clock and solves the bit timing. Each channel of a multi-channel adapter is its own picker row. |
 | **SocketCAN** | Linux only. Bring the link up first: `sudo ip link set can0 up type can bitrate 500000`. |
 | **slcan** | Lawicel ASCII adapters over a serial port. |
 | **virtual** | Loopback. Always offered, so the tool is usable with nothing plugged in. |
 
 On Linux, `tuican --print-udev-rule` prints the rule that fixes the usual
 permission error on USB adapters.
+
+### Several channels, several instances
+
+An adapter with more than one CAN channel lists each one (`candleLight ch0`,
+`candleLight ch1`), and you can run one tuican per channel at the same time.
+Only one program can claim a USB device, so the first instance to open it owns
+it and shares the other channels through a Unix socket in the temp directory;
+the next instance to pick another channel of the same adapter goes through it.
+If the owner quits, the others see their link drop and reconnect on their own,
+one of them becoming the new owner. On Linux, an adapter already bound to the
+kernel's gs_usb driver is not offered over USB: its channels are SocketCAN
+interfaces (`can0`, `can1`), which any number of programs can share.
+
+### CAN FD
+
+After the bitrate, the picker asks for a data bitrate: `classic CAN` or one of
+1, 2, 4, 5 or 8 Mbit/s for the FD data phase (`--data-bitrate` on the command
+line). Messages longer than 8 bytes then go out as FD frames with bit rate
+switching, and raw sends take up to 64 bytes. Received FD frames are decoded
+like any other; `i` shows that a frame was FD. Supported on gs_usb adapters
+whose firmware reports FD, on SocketCAN interfaces configured with `fd on`, and
+on slcan firmwares that implement the FD extension.
 
 If the board is reset while connected, the link drops. tuican notices, reopens
 it, and puts the periodic sends back, so a reset costs you nothing. The header
@@ -202,6 +268,8 @@ tuican --dbc board.dbc
 tuican --dbc board.dbc --rules car.rules.toml
 tuican --dbc board.dbc --interface socketcan --channel can0
 tuican --interface gs_usb --bitrate 1000000
+tuican --interface gs_usb --channel 1 --bitrate 500000 --data-bitrate 2000000
+tuican --interface replay --channel tuican-1700000000.log
 tuican --last                    # reconnect to the previous session, no pickers
 ```
 
@@ -211,13 +279,12 @@ tuican --last                    # reconnect to the previous session, no pickers
   `tuican.log` under your platform's state directory.
 - Config (last interface, bitrate, DBC, rules file, mouse setting) lives in
   `tuican/config.toml` under your platform's config directory.
-- Classic CAN only for now. The payload type and the codec are already 64-byte
-  clean, so CAN FD is a transport-level change.
 
 ## Status
 
 The gs_usb path is what I use daily, on macOS with a candleLight adapter.
-SocketCAN and slcan are written to their specifications and compile, but I have
+Socketcan has been tested on a Pi and some Linux laptops, and they both work.
+Slcan is written to its specifications and compile, but I have
 not yet exercised them against hardware. Reports welcome.
 
 ## AI assistance

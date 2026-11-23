@@ -43,6 +43,14 @@ pub fn fmt_bitrate(bps: u32) -> String {
     }
 }
 
+/// `500 kbit/s`, or `500 kbit/s / 2 Mbit/s` when a CAN FD data rate is set.
+pub fn fmt_rates(bitrate: u32, data_bitrate: Option<u32>) -> String {
+    match data_bitrate {
+        Some(d) => format!("{} / {} FD", fmt_bitrate(bitrate), fmt_bitrate(d)),
+        None => fmt_bitrate(bitrate),
+    }
+}
+
 /// ~30 fps. A busy bus produces far more events than frames; they are coalesced
 /// into whatever the next draw shows.
 const FRAME: Duration = Duration::from_millis(33);
@@ -135,20 +143,33 @@ fn spec_from_args(args: &cli::Cli) -> Option<TransportSpec> {
     let bitrate = args.bitrate.unwrap_or(500_000);
     match args.interface.as_deref()? {
         "virtual" | "vcan" => Some(TransportSpec::Virtual),
-        "slcan" => args
+        "replay" => args
             .channel
             .clone()
-            .map(|port| TransportSpec::Slcan { port, bitrate }),
+            .map(|path| TransportSpec::Replay { path: path.into() }),
+        "slcan" => args.channel.clone().map(|port| TransportSpec::Slcan {
+            port,
+            bitrate,
+            data_bitrate: args.data_bitrate,
+        }),
         #[cfg(target_os = "linux")]
         "socketcan" => args
             .channel
             .clone()
             .map(|iface| TransportSpec::SocketCan { iface }),
-        // gs_usb has no stable channel name, so we still have to look for it.
-        "gs_usb" | "candlelight" => transport::discover::scan(bitrate)
-            .into_iter()
-            .map(|c| c.spec)
-            .find(|s| matches!(s, TransportSpec::GsUsb { .. })),
+        // gs_usb has no stable device name, so we still have to look for it.
+        "gs_usb" | "candlelight" => {
+            let want: u8 = args
+                .channel
+                .as_deref()
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0);
+            transport::discover::scan(bitrate)
+                .into_iter()
+                .map(|c| c.spec)
+                .find(|s| matches!(s, TransportSpec::GsUsb { channel, .. } if *channel == want))
+                .map(|s| s.with_data_bitrate(args.data_bitrate))
+        }
         _ => None,
     }
 }
@@ -177,6 +198,7 @@ fn run(
         // Rules see the batch as one state, so a rule that watches two messages
         // does not fire on a half-updated picture.
         app.run_rules();
+        app.refresh_detail();
 
         while poll(Duration::ZERO)? {
             match read()? {

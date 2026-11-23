@@ -6,6 +6,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 
 use crate::app::action::Pane;
+use crate::app::editor::{Editor, Row, Slot};
 use crate::app::{App, Detail, DetailRow, Link, Picker, PickerKind, Prompt};
 use crate::canid;
 use crate::dbc::mux;
@@ -46,11 +47,15 @@ fn block(title: String, active: bool) -> Block<'static> {
 }
 
 pub fn header(f: &mut Frame, area: Rect, app: &App) {
-    let link = match app.link {
+    let mut link = match app.link {
         Link::Up => format!(" ● {} ", app.link_label),
         Link::Retrying => format!(" ◐ {} ", app.link_label),
         Link::Down => " ○ not connected ".to_string(),
     };
+    // Recording is the one state you must never forget is on.
+    if app.logging.is_some() {
+        link.push_str(&format!("│ REC {} ", app.stats.logged));
+    }
     // Least important last: a narrow terminal drops fields off the end rather
     // than clipping one mid-word.
     let fields = [
@@ -196,8 +201,8 @@ pub fn rx(f: &mut Frame, area: Rect, app: &App) {
     header.push_str("  decoded");
 
     let inner = area.height.saturating_sub(2) as usize;
-    let items: Vec<ListItem> = app
-        .rx
+    let shown = app.visible_rx();
+    let items: Vec<ListItem> = shown
         .iter()
         .enumerate()
         .skip(app.rx_scroll.offset)
@@ -233,7 +238,16 @@ pub fn rx(f: &mut Frame, area: Rect, app: &App) {
 
     // Three separate widgets rather than one List with a block: the block owns
     // row 0, the column header owns row 1, and the rows start at row 2.
-    let title = format!("receive  {} ids", app.rx.len());
+    let title = if app.rx_filter.is_empty() {
+        format!("receive  {} ids", app.rx.len())
+    } else {
+        format!(
+            "receive  {} of {} ids  /{}",
+            shown.len(),
+            app.rx.len(),
+            app.rx_filter
+        )
+    };
     f.render_widget(block(title, active), area);
     f.render_widget(
         Paragraph::new(header).style(theme::dim()),
@@ -395,7 +409,8 @@ pub fn rules_panel(f: &mut Frame, area: Rect, app: &App) {
     let body = with_header(f, area, title, active, &header);
     if app.rules.rules.is_empty() {
         f.render_widget(
-            Paragraph::new("  no rules loaded, start with --rules FILE").style(theme::dim()),
+            Paragraph::new("  no rules yet: a writes one, or start with --rules FILE")
+                .style(theme::dim()),
             body,
         );
     } else {
@@ -418,9 +433,12 @@ pub fn hints(f: &mut Frame, area: Rect, app: &App) {
     let mouse = if app.mouse { "mouse:on" } else { "mouse:off" };
     let full = format!(
         " tab pane · / filter · ⏎ edit · s send · p cyclic · x stop · r raw · c clear · \
-         F3 dbc · F4 iface · F5 cyclic · F6 rules · F2 {mouse} · ? help · q quit "
+         P plot · F3 dbc · F4 iface · F5 cyclic · F6 rules · F8 log · F9 plot · F2 {mouse} · \
+         ? help · q quit "
     );
-    let short = format!(" tab · / · ⏎ · s · p · x · r · c · F3 · F4 · F5 · F6 · ? · q  [{mouse}] ");
+    let short = format!(
+        " tab · / · ⏎ · s · p · x · r · c · P · F3 · F4 · F5 · F6 · F8 · F9 · ? · q  [{mouse}] "
+    );
     let text = if full.len() <= area.width as usize {
         full
     } else {
@@ -457,15 +475,19 @@ pub fn prompt(f: &mut Frame, area: Rect, prompt: &Prompt) {
 pub fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
     let hint = match picker.kind {
         PickerKind::Interface(_) => "↑↓ choose · ⏎ connect · esc skip",
-        PickerKind::Bitrate(_) => "↑↓ choose · ⏎ connect · esc back",
+        PickerKind::Bitrate(_) => "↑↓ choose · ⏎ next · esc back",
+        PickerKind::DataBitrate(_) => "↑↓ choose · ⏎ connect · esc back",
         PickerKind::Dbc(_) => "↑↓ choose · ⏎ load · esc skip",
+        PickerKind::Plot(_) => "↑↓ choose · ⏎ or space toggles · esc done",
+        PickerKind::Editor(_) => "↑↓ choose · ⏎ pick · esc back",
     };
     let width = area.width.saturating_sub(2) as usize;
     let label_width = width / 2;
+    let visible = picker.visible();
 
-    let items: Vec<ListItem> = picker
-        .rows
+    let items: Vec<ListItem> = visible
         .iter()
+        .map(|&r| &picker.rows[r])
         .enumerate()
         .map(|(i, row)| {
             let text = format!(
@@ -483,15 +505,19 @@ pub fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
         })
         .collect();
 
+    let title = if picker.filterable {
+        format!(" {}  type to filter: {}▏ ", picker.title, picker.query)
+    } else {
+        format!(" {} ", picker.title)
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme::border(true))
-        .title(Span::styled(
-            format!(" {} ", picker.title),
-            theme::title(true),
-        ))
+        .title(Span::styled(title, theme::title(true)))
         .title_bottom(Span::styled(format!(" {hint} "), theme::dim()));
-    f.render_widget(List::new(items).block(block), area);
+    // Stateful so a long list scrolls to keep the cursor in view.
+    let mut state = ratatui::widgets::ListState::default().with_selected(Some(picker.index));
+    f.render_stateful_widget(List::new(items).block(block), area, &mut state);
 }
 
 const KEYS: &[(&str, &str)] = &[
@@ -502,19 +528,27 @@ const KEYS: &[(&str, &str)] = &[
     ("ctrl-d / ctrl-u", "half page down / up"),
     ("ctrl-f / ctrl-b", "page down / up"),
     ("H / M / L", "top, middle, bottom of the screen"),
-    ("/", "filter messages (starts empty each time)"),
+    ("/", "filter messages; in the receive pane, search it"),
     ("enter", "edit signal, or act on the panel row"),
     ("i", "show the row under the cursor in full"),
     ("s", "send the selected message once"),
     ("p", "start or stop sending it periodically"),
-    ("d", "stop the periodic send under the cursor"),
+    (
+        "d",
+        "stop the periodic send; in rules, delete (press twice)",
+    ),
     ("x", "stop every periodic send"),
     ("r", "raw send, e.g.  4E5 11 22 33"),
     ("c", "clear the receive table"),
+    ("P", "plot a signal, or pick a message's signals"),
+    ("+ / -", "plot: shorter / longer time window"),
+    ("a / e", "new rule / edit the selected rule"),
     ("F2", "mouse on/off (off restores text selection)"),
     ("F3 / F4", "change DBC / change interface"),
     ("F5 / F6", "cyclic panel / rules panel"),
     ("F7", "reload the rules file"),
+    ("F8", "start / stop logging every frame to a .log"),
+    ("F9", "show / hide the plot"),
     ("q", "quit"),
 ];
 
@@ -640,4 +674,82 @@ pub fn help(f: &mut Frame, area: Rect) {
         .title(Span::styled(" keys ", theme::title(true)))
         .title_bottom(Span::styled(" any key closes ", theme::dim()));
     f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// The editor form as lines, with a section heading wherever the kind of row
+/// changes. Also returns which line the cursor is on, for scrolling.
+fn editor_lines(ed: &Editor, focused: bool, file: &str) -> (Vec<Line<'static>>, usize) {
+    let section = |row: Row| match row {
+        Row::Cond(Slot::All, _) | Row::AddCond(Slot::All) => Some("when all of these hold"),
+        Row::Cond(Slot::Any, _) | Row::AddCond(Slot::Any) => Some("and any one of these"),
+        Row::Act(_) | Row::AddAct => Some("then"),
+        Row::Save => Some(""),
+        _ => None,
+    };
+    let selected = ed.selected();
+    let mut lines = Vec::new();
+    let mut cursor_line = 0;
+    let mut current = None;
+    for row in ed.rows() {
+        let s = section(row);
+        if s.is_some() && s != current {
+            lines.push(Line::from(""));
+            if let Some(title) = s.filter(|t| !t.is_empty()) {
+                lines.push(Line::from(Span::styled(title.to_string(), theme::dim())));
+            }
+            current = s;
+        }
+        let indent = if s.is_some_and(|t| !t.is_empty()) {
+            "  "
+        } else {
+            ""
+        };
+        let mut text = format!("{indent}{}", ed.text(row));
+        if row == Row::Save {
+            text.push_str(&format!("   writes {file}"));
+        }
+        let style = if row == selected {
+            cursor_line = lines.len();
+            theme::selected(focused)
+        } else if matches!(
+            row,
+            Row::AddCond(_) | Row::AddAct | Row::Save | Row::Discard
+        ) {
+            theme::accent()
+        } else {
+            theme::normal()
+        };
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    (lines, cursor_line)
+}
+
+pub fn editor_height(ed: &Editor) -> u16 {
+    editor_lines(ed, true, "").0.len() as u16
+}
+
+pub fn editor(f: &mut Frame, area: Rect, ed: &Editor, focused: bool, file: &str) {
+    let (lines, cursor) = editor_lines(ed, focused, file);
+    let visible = area.height.saturating_sub(2) as usize;
+    let scroll = (cursor + 1).saturating_sub(visible);
+    let title = match (ed.index, ed.dirty) {
+        (None, _) => " new rule ",
+        (Some(_), true) => " edit rule (changed) ",
+        (Some(_), false) => " edit rule ",
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme::border(focused))
+        .title(Span::styled(title, theme::title(true)))
+        .title_bottom(Span::styled(
+            " j k move · ⏎ change · d remove · esc close ",
+            theme::dim(),
+        ))
+        .padding(ratatui::widgets::Padding::horizontal(1));
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .scroll((scroll as u16, 0)),
+        area,
+    );
 }

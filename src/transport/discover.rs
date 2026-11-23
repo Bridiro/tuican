@@ -24,38 +24,80 @@ pub fn scan(default_bitrate: u32) -> Vec<Candidate> {
         label: "virtual".into(),
         detail: "loopback, no hardware needed".into(),
     });
+    out.extend(logs());
     out
 }
 
+/// Recorded sessions in the working directory, newest first, to replay.
+fn logs() -> Vec<Candidate> {
+    let Ok(entries) = std::fs::read_dir(".") else {
+        return Vec::new();
+    };
+    let mut found: Vec<_> = entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "log"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    found
+        .into_iter()
+        .map(|(_, path)| Candidate {
+            label: format!(
+                "replay {}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            detail: "recorded traffic, played back as received".into(),
+            spec: TransportSpec::Replay { path },
+        })
+        .collect()
+}
+
+/// One row per CAN channel, so a two-channel adapter offers both, and two
+/// instances can each take one.
 fn gs_usb_devices(bitrate: u32) -> Vec<Candidate> {
     let Ok(devices) = rusb::devices() else {
         return Vec::new();
     };
-    devices
-        .iter()
-        .filter_map(|d| {
-            let desc = d.device_descriptor().ok()?;
-            let (vid, pid) = (desc.vendor_id(), desc.product_id());
-            gs_usb::KNOWN
-                .iter()
-                .find(|(v, p, _)| *v == vid && *p == pid)?;
-            Some(Candidate {
+    let mut out = Vec::new();
+    for d in devices.iter() {
+        let Ok(desc) = d.device_descriptor() else {
+            continue;
+        };
+        let (vid, pid) = (desc.vendor_id(), desc.product_id());
+        if !gs_usb::KNOWN.iter().any(|(v, p, _)| *v == vid && *p == pid) {
+            continue;
+        }
+        // Already listed as SocketCAN interfaces, which can be shared freely.
+        if gs_usb::kernel_owned(&d) {
+            continue;
+        }
+        let count = gs_usb::channel_count(&d).unwrap_or(1);
+        for channel in 0..count {
+            let name = gs_usb::describe_ids(vid, pid);
+            out.push(Candidate {
                 spec: TransportSpec::GsUsb {
                     bus: d.bus_number(),
                     address: d.address(),
                     vid,
                     pid,
+                    channel,
                     bitrate,
+                    data_bitrate: None,
                 },
-                label: gs_usb::describe_ids(vid, pid),
+                label: if count > 1 {
+                    format!("{name} ch{channel}")
+                } else {
+                    name
+                },
                 detail: format!(
                     "usb {:03}:{:03}  {vid:04x}:{pid:04x}",
                     d.bus_number(),
                     d.address()
                 ),
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    out
 }
 
 fn serial_ports(bitrate: u32) -> Vec<Candidate> {
@@ -83,6 +125,7 @@ fn serial_ports(bitrate: u32) -> Vec<Candidate> {
                 spec: TransportSpec::Slcan {
                     port: p.port_name.clone(),
                     bitrate,
+                    data_bitrate: None,
                 },
                 label: format!("slcan {}", p.port_name),
                 detail,

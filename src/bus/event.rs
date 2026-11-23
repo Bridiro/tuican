@@ -13,6 +13,8 @@ pub struct Stats {
     pub rx: u64,
     /// Message name → frames sent, for the cyclic strip.
     pub cyclic: Vec<(String, u64)>,
+    /// Frames written to the log since it started.
+    pub logged: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -36,5 +38,7 @@ pub enum Event {
         attempt: u32,
     },
     BusError(String),
+    /// The log file now being written, or `None` once it is closed.
+    Logging(Option<std::path::PathBuf>),
     Stats(Stats),
 }

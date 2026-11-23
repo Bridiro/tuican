@@ -8,7 +8,7 @@ impl App {
         match pane {
             Pane::Messages => self.visible_messages().len(),
             Pane::Signals => self.current_message().map_or(0, |m| m.signals.len()),
-            Pane::Rx => self.rx.len(),
+            Pane::Rx => self.visible_rx().len(),
             Pane::Cyclic => self.cyclic.len(),
             Pane::Rules => self.rules.rules.len(),
         }

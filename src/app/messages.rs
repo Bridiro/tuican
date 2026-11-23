@@ -23,6 +23,11 @@ impl App {
             .collect()
     }
 
+    /// The receive rows the pane shows, after its search.
+    pub fn visible_rx(&self) -> Vec<&crate::app::rx_table::RxRow> {
+        self.rx.matching(&self.rx_filter)
+    }
+
     pub fn current_message(&self) -> Option<&MessageDef> {
         let shown = self.visible_messages();
         shown

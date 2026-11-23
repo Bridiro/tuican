@@ -5,6 +5,7 @@ use std::time::Duration;
 use super::action::Action;
 use super::{App, CyclicEntry, Mode, Prompt, PromptKind, Scroll, trim};
 use crate::bus::command::Command;
+use crate::dbc::SignalDef;
 use crate::dbc::mux;
 use crate::transport::Payload;
 
@@ -19,20 +20,7 @@ impl App {
         else {
             return;
         };
-        // Show what the field can actually hold, so an out-of-range entry is
-        // avoidable rather than merely reported.
-        let hint = if !sig.choices.is_empty() {
-            let opts: Vec<String> = sig
-                .choices
-                .iter()
-                .take(6)
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
-            format!(" ({})", opts.join(", "))
-        } else {
-            let (lo, hi) = mux::effective_range(sig);
-            format!(" [{} .. {}]", trim(lo), trim(hi))
-        };
+        let hint = value_hint(sig);
         let current = self
             .values_of(&msg.name)
             .get(&sig.name)
@@ -71,39 +59,54 @@ impl App {
             Action::PromptChar(c) => {
                 prompt.buffer.push(c);
                 // The filter is live: no need to press enter to see it work.
-                if prompt.kind == PromptKind::Filter {
-                    self.apply_filter();
-                }
+                self.apply_filter();
             }
             Action::PromptBackspace => {
                 prompt.buffer.pop();
-                if prompt.kind == PromptKind::Filter {
-                    self.apply_filter();
-                }
+                self.apply_filter();
             }
             Action::Cancel => {
-                let was_filter = prompt.kind == PromptKind::Filter;
+                let kind = prompt.kind;
                 self.mode = Mode::Normal;
-                if was_filter {
-                    // Esc undoes the `/`, rather than also clearing a filter the
-                    // user had deliberately set earlier.
-                    self.filter = std::mem::take(&mut self.filter_before);
-                    self.msg_index = 0;
+                if matches!(kind, PromptKind::EditorName | PromptKind::EditorNumber) {
+                    return self.editor_back();
                 }
+                // Esc undoes the `/`, rather than also clearing a filter the
+                // user had deliberately set earlier.
+                let before = std::mem::take(&mut self.filter_before);
+                match kind {
+                    PromptKind::Filter => self.filter = before,
+                    PromptKind::RxFilter => self.rx_filter = before,
+                    _ => return,
+                }
+                self.reset_filtered_cursor();
             }
             Action::PromptSubmit => self.submit_prompt(),
             _ => {}
         }
     }
 
+    /// Live filtering while typing; other prompts ignore it.
     pub(super) fn apply_filter(&mut self) {
         let Mode::Prompt(p) = &self.mode else { return };
-        self.filter = p.buffer.clone();
-        self.msg_index = 0;
-        self.msg_scroll = Scroll {
+        match p.kind {
+            PromptKind::Filter => self.filter = p.buffer.clone(),
+            PromptKind::RxFilter => self.rx_filter = p.buffer.clone(),
+            _ => return,
+        }
+        self.reset_filtered_cursor();
+    }
+
+    /// A filtered list changed under the cursor: go back to its top.
+    pub(super) fn reset_filtered_cursor(&mut self) {
+        let top = Scroll {
             offset: 0,
             follow: true,
         };
+        self.msg_index = 0;
+        self.msg_scroll = top;
+        self.rx_index = 0;
+        self.rx_scroll = top;
     }
 
     pub(super) fn submit_prompt(&mut self) {
@@ -123,9 +126,14 @@ impl App {
                 self.filter = text;
                 self.msg_index = 0;
             }
+            PromptKind::RxFilter => {
+                self.rx_filter = text;
+                self.rx_index = 0;
+            }
             PromptKind::SignalValue => self.commit_signal_value(&text),
             PromptKind::Period => self.commit_period(&text),
             PromptKind::RawSend => self.commit_raw_send(&text),
+            PromptKind::EditorName | PromptKind::EditorNumber => self.editor_prompted(kind, &text),
         }
     }
 
@@ -139,22 +147,9 @@ impl App {
         else {
             return;
         };
-        let value = match text.parse::<f64>() {
-            Ok(v) => v,
-            // Fall back to matching an enum name, so you can type `ACTIVE`.
-            Err(_) => {
-                let hit = sig
-                    .choices
-                    .iter()
-                    .find(|(_, name)| name.eq_ignore_ascii_case(text));
-                match hit {
-                    Some((&raw, _)) => raw as f64 * sig.factor + sig.offset,
-                    None => {
-                        self.status = format!("cannot read {text:?} as a number or a value name");
-                        return;
-                    }
-                }
-            }
+        let Some(value) = parse_signal_value(sig, text) else {
+            self.status = format!("cannot read {text:?} as a number or a value name");
+            return;
         };
         let (lo, hi) = mux::representable_range(sig);
         if value < lo || value > hi {
@@ -236,8 +231,9 @@ impl App {
                 }
             }
         }
-        if data.len() > 8 {
-            self.status = "classic CAN carries at most 8 bytes".into();
+        // More than 8 bytes goes out as CAN FD.
+        if data.len() > Payload::MAX {
+            self.status = "CAN FD carries at most 64 bytes".into();
             return;
         }
         let Some(id) = crate::canid::make(raw, raw > 0x7FF) else {
@@ -248,4 +244,32 @@ impl App {
         self.send_command(Command::Send { id, data: payload });
         self.status = format!("sent raw {} {}", crate::canid::display(id), payload.hex());
     }
+}
+
+/// What a signal can hold, for a prompt label, so an out-of-range entry is
+/// avoidable rather than merely reported.
+pub(super) fn value_hint(sig: &SignalDef) -> String {
+    if !sig.choices.is_empty() {
+        let opts: Vec<String> = sig
+            .choices
+            .iter()
+            .take(6)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        format!(" ({})", opts.join(", "))
+    } else {
+        let (lo, hi) = mux::effective_range(sig);
+        format!(" [{} .. {}]", trim(lo), trim(hi))
+    }
+}
+
+/// A number, or a value name from the signal's table so you can type `ACTIVE`.
+pub(super) fn parse_signal_value(sig: &SignalDef, text: &str) -> Option<f64> {
+    if let Ok(v) = text.parse::<f64>() {
+        return v.is_finite().then_some(v);
+    }
+    sig.choices
+        .iter()
+        .find(|(_, name)| name.eq_ignore_ascii_case(text))
+        .map(|(&raw, _)| raw as f64 * sig.factor + sig.offset)
 }
