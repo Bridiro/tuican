@@ -8,6 +8,7 @@
 //! reactions rather than a list, and [`MAX_PASSES`] bounds a cycle in it.
 
 pub mod load;
+pub mod save;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

@@ -21,16 +21,22 @@ pub struct Cli {
     #[arg(long, value_name = "FILE")]
     pub rules: Option<PathBuf>,
 
-    /// Adapter to use: gs_usb, socketcan, slcan, or virtual.
+    /// Adapter to use: gs_usb, socketcan, slcan, virtual, or replay.
     #[arg(long, value_name = "KIND")]
     pub interface: Option<String>,
 
-    /// Channel for the chosen adapter: `can0`, or a serial port for slcan.
+    /// Channel for the chosen adapter: `can0`, a serial port for slcan, a
+    /// channel number (`1`) for a multi-channel gs_usb adapter, or a log file
+    /// for replay.
     #[arg(long, value_name = "NAME")]
     pub channel: Option<String>,
 
     #[arg(long, value_name = "BPS")]
     pub bitrate: Option<u32>,
+
+    /// CAN FD data-phase bitrate. Without it the link is classic CAN.
+    #[arg(long, value_name = "BPS")]
+    pub data_bitrate: Option<u32>,
 
     /// Reconnect to the last session and skip both pickers.
     #[arg(long)]

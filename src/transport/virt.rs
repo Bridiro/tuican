@@ -71,7 +71,7 @@ pub mod flaky {
             // drop and can tell "never worked" from "worked, then dropped".
             if self.sent > 3
                 && FAILURES_LEFT
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                     .is_ok()
             {
                 return Err(TransportError::Disconnected);

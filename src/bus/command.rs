@@ -24,5 +24,8 @@ pub enum Command {
     },
     ClearCyclic(String),
     ClearAllCyclic,
+    /// Write every frame, both directions, to this file until `StopLog`.
+    StartLog(std::path::PathBuf),
+    StopLog,
     Shutdown,
 }

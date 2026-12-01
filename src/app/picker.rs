@@ -5,7 +5,7 @@ use super::{App, Mode, Picker, PickerKind, PickerRow};
 use crate::bus::command::Command;
 use crate::dbc;
 use crate::transport::discover;
-use crate::transport::spec::{COMMON_BITRATES, TransportSpec};
+use crate::transport::spec::{COMMON_BITRATES, DATA_BITRATES, TransportSpec};
 
 impl App {
     pub fn open_interface_picker(&mut self, startup: bool) {
@@ -28,6 +28,8 @@ impl App {
             kind: PickerKind::Interface(found.into_iter().map(|c| c.spec).collect()),
             startup,
             then_interface: false,
+            query: String::new(),
+            filterable: false,
         });
     }
 
@@ -75,6 +77,8 @@ impl App {
             kind: PickerKind::Dbc(found),
             startup,
             then_interface,
+            query: String::new(),
+            filterable: false,
         });
     }
 
@@ -96,6 +100,38 @@ impl App {
             kind: PickerKind::Bitrate(spec),
             startup,
             then_interface: false,
+            query: String::new(),
+            filterable: false,
+        });
+    }
+
+    /// Classic CAN first, so the common case stays one Enter.
+    fn open_data_bitrate_picker(&mut self, spec: TransportSpec, startup: bool) {
+        let mut rows = vec![PickerRow {
+            label: "classic CAN".into(),
+            detail: "no FD".into(),
+        }];
+        rows.extend(DATA_BITRATES.iter().map(|&b| PickerRow {
+            label: crate::fmt_bitrate(b),
+            detail: "CAN FD data phase".into(),
+        }));
+        let index = self
+            .config
+            .interface
+            .as_ref()
+            .filter(|last| last.same_device(&spec))
+            .and_then(|last| last.data_bitrate())
+            .and_then(|d| DATA_BITRATES.iter().position(|&b| b == d))
+            .map_or(0, |i| i + 1);
+        self.mode = Mode::Picker(Picker {
+            title: "data bitrate".into(),
+            rows,
+            index,
+            kind: PickerKind::DataBitrate(spec),
+            startup,
+            then_interface: false,
+            query: String::new(),
+            filterable: false,
         });
     }
 
@@ -105,11 +141,23 @@ impl App {
         };
         match action {
             Action::PickerMove(step) | Action::Move(step) => {
-                let len = picker.rows.len().max(1);
+                let len = picker.visible().len().max(1);
                 picker.index = (picker.index as i32 + step).rem_euclid(len as i32) as usize;
+            }
+            Action::PromptChar(c) if picker.filterable => {
+                picker.query.push(c);
+                picker.index = 0;
+            }
+            Action::PromptBackspace if picker.filterable => {
+                picker.query.pop();
+                picker.index = 0;
             }
             Action::Cancel => {
                 let startup = picker.startup;
+                if let PickerKind::Editor(_) = picker.kind {
+                    self.editor_back();
+                    return;
+                }
                 self.mode = Mode::Normal;
                 if startup {
                     self.status =
@@ -117,6 +165,12 @@ impl App {
                 }
             }
             Action::PickerAccept | Action::PromptSubmit => self.accept_picker(),
+            Action::Plot => {
+                // P inside the plot picker toggles too, as it would outside.
+                if matches!(picker.kind, PickerKind::Plot(_)) {
+                    self.accept_picker();
+                }
+            }
             Action::Quit => self.quit(),
             _ => {}
         }
@@ -126,7 +180,10 @@ impl App {
         let Mode::Picker(picker) = &mut self.mode else {
             return;
         };
-        let index = picker.index;
+        // The cursor counts filtered rows; the kinds below index the full list.
+        let Some(index) = picker.visible().get(picker.index).copied() else {
+            return; // nothing matches the filter, so there is nothing to accept
+        };
         let startup = picker.startup;
         let then_interface = picker.then_interface;
         let kind = std::mem::replace(&mut picker.kind, PickerKind::Interface(Vec::new()));
@@ -146,8 +203,22 @@ impl App {
             PickerKind::Bitrate(spec) => {
                 let rate = COMMON_BITRATES.get(index).copied().unwrap_or(500_000);
                 self.config.bitrate = rate;
-                self.connect(spec.with_bitrate(rate), startup);
+                let spec = spec.with_bitrate(rate);
+                if spec.may_do_fd() {
+                    self.open_data_bitrate_picker(spec, startup);
+                } else {
+                    self.connect(spec, startup);
+                }
             }
+            PickerKind::DataBitrate(spec) => {
+                let rate = index
+                    .checked_sub(1)
+                    .and_then(|i| DATA_BITRATES.get(i))
+                    .copied();
+                self.connect(spec.with_data_bitrate(rate), startup);
+            }
+            PickerKind::Plot(message) => self.toggle_plot_signal(&message, index),
+            PickerKind::Editor(step) => self.editor_picked(step, index),
             PickerKind::Dbc(paths) => {
                 if let Some(path) = paths.into_iter().nth(index) {
                     self.load_dbc(&path);

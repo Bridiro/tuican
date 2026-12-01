@@ -10,6 +10,15 @@ use crate::app::action::{Action, Pane};
 use crate::ui::layout::LayoutMap;
 
 pub fn map(event: MouseEvent, layout: &LayoutMap, mode: &Mode) -> Action {
+    // The wheel scrolls the inspect overlay; nothing else from the mouse
+    // reaches it, so moving the pointer can never close it.
+    if let Mode::Detail(_) = mode {
+        return match event.kind {
+            MouseEventKind::ScrollDown => Action::Move(3),
+            MouseEventKind::ScrollUp => Action::Move(-3),
+            _ => Action::None,
+        };
+    }
     // A modal owns the keyboard; let it own the mouse too rather than have a
     // click quietly change the selection behind an open prompt.
     if !matches!(mode, Mode::Normal) {

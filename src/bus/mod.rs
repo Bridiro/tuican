@@ -8,12 +8,15 @@ pub mod command;
 pub mod cyclic;
 pub mod event;
 
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 
-use crate::transport::{self, Frame, Transport, TransportSpec};
+use crate::transport::{self, Frame, Transport, TransportSpec, candump};
 use command::Command;
 use cyclic::Cyclic;
 use event::{Event, Stats};
@@ -23,7 +26,9 @@ use event::{Event, Stats};
 /// Draining continuously is not an optimisation. It stops a gs_usb adapter
 /// backing up and stalling its own transmit path.
 const DRAIN_SLICE: Duration = Duration::from_millis(10);
-const IDLE_SLICE: Duration = Duration::from_millis(20);
+/// Also how often an adapter shared with other instances gets to serve them,
+/// so it bounds the latency of their sends.
+const IDLE_SLICE: Duration = Duration::from_millis(5);
 const STATS_EVERY: Duration = Duration::from_millis(200);
 
 /// How soon to try again after the link drops, and the ceiling the backoff
@@ -46,6 +51,8 @@ pub struct Bus {
     stats: Stats,
     stats_sent: Instant,
     running: bool,
+    /// Written here rather than by the UI so a busy screen never drops a frame.
+    log: Option<(BufWriter<File>, PathBuf)>,
 }
 
 pub fn spawn(commands: Receiver<Command>, events: Sender<Event>) -> JoinHandle<()> {
@@ -64,6 +71,7 @@ pub fn spawn(commands: Receiver<Command>, events: Sender<Event>) -> JoinHandle<(
                 stats: Stats::default(),
                 stats_sent: Instant::now(),
                 running: true,
+                log: None,
             }
             .run()
         })
@@ -125,6 +133,8 @@ impl Bus {
             } => self.cyclic.set(key, id, data, period),
             Command::ClearCyclic(key) => self.cyclic.remove(&key),
             Command::ClearAllCyclic => self.cyclic.clear(),
+            Command::StartLog(path) => self.start_log(path),
+            Command::StopLog => self.stop_log(),
             Command::Shutdown => self.running = false,
         }
     }
@@ -211,13 +221,12 @@ impl Bus {
             self.emit(Event::BusError("not connected".into()));
             return;
         };
-        let frame = Frame {
-            id,
-            data: *data,
-            echo: false,
-        };
+        let frame = Frame::new(id, *data);
         match t.send(&frame) {
-            Ok(()) => self.stats.tx += 1,
+            Ok(()) => {
+                self.stats.tx += 1;
+                self.log(&frame, true);
+            }
             Err(e) => {
                 self.stats.tx_errors += 1;
                 let fatal = matches!(e, transport::TransportError::Disconnected);
@@ -242,6 +251,7 @@ impl Bus {
                 Ok(Some(frame)) if frame.echo => self.stats.tx_echo += 1,
                 Ok(Some(frame)) => {
                     self.stats.rx += 1;
+                    self.log(&frame, false);
                     self.emit(Event::Rx(frame, Instant::now()));
                 }
                 Ok(None) => return,
@@ -263,8 +273,56 @@ impl Bus {
         }
     }
 
+    fn start_log(&mut self, path: PathBuf) {
+        self.stop_log();
+        match File::create(&path) {
+            Ok(file) => {
+                self.stats.logged = 0;
+                self.log = Some((BufWriter::new(file), path.clone()));
+                self.emit(Event::Logging(Some(path)));
+            }
+            Err(e) => self.emit(Event::BusError(format!(
+                "cannot log to {}: {e}",
+                path.display()
+            ))),
+        }
+    }
+
+    fn stop_log(&mut self) {
+        if let Some((mut out, path)) = self.log.take() {
+            if let Err(e) = out.flush() {
+                self.emit(Event::BusError(format!("log {}: {e}", path.display())));
+            }
+            self.emit(Event::Logging(None));
+        }
+    }
+
+    fn log(&mut self, frame: &Frame, tx: bool) {
+        let Some((out, path)) = self.log.as_mut() else {
+            return;
+        };
+        let iface = self
+            .spec
+            .as_ref()
+            .map_or("can0".into(), TransportSpec::log_name);
+        let line = candump::log_line(SystemTime::now(), &iface, frame, tx);
+        if let Err(e) = writeln!(out, "{line}") {
+            // A full disk must not go unnoticed for the rest of the session.
+            let msg = format!("log {} stopped: {e}", path.display());
+            self.log = None;
+            self.emit(Event::BusError(msg));
+            self.emit(Event::Logging(None));
+            return;
+        }
+        self.stats.logged += 1;
+    }
+
     fn report_now(&mut self) {
         self.stats_sent = Instant::now();
+        // Bounds what a crash or power cut can lose to one stats period.
+        if let Some((out, _)) = self.log.as_mut() {
+            let _ = out.flush();
+        }
         self.stats.cyclic = self.cyclic.counts();
         let stats = self.stats.clone();
         self.emit(Event::Stats(stats));
@@ -366,5 +424,38 @@ mod tests {
             .max()
             .unwrap_or(0);
         assert!(tx > 5, "periodic sends did not resume (tx = {tx})");
+    }
+
+    /// Everything that crosses the wire, both ways, ends up in the log.
+    #[test]
+    fn a_log_records_what_we_send_and_what_comes_back() {
+        let path = std::env::temp_dir().join(format!("tuican-bus-{}.log", std::process::id()));
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let (evt_tx, evt_rx) = crossbeam_channel::unbounded();
+        let handle = spawn(cmd_rx, evt_tx);
+
+        cmd_tx
+            .send(Command::Connect(TransportSpec::Virtual))
+            .unwrap();
+        cmd_tx.send(Command::StartLog(path.clone())).unwrap();
+        cmd_tx
+            .send(Command::Send {
+                id: canid::make(0x123, false).unwrap(),
+                data: Payload::new(&[0xAA]),
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        cmd_tx.send(Command::StopLog).unwrap();
+        cmd_tx.send(Command::Shutdown).unwrap();
+        handle.join().unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(text.contains("123#AA T"), "tx missing:\n{text}");
+        assert!(text.contains("123#AA R"), "loopback rx missing:\n{text}");
+        assert!(
+            evt_rx.try_iter().any(|e| matches!(e, Event::Logging(None))),
+            "the UI is told the log closed"
+        );
     }
 }

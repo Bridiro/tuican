@@ -6,6 +6,7 @@ pub mod input;
 pub mod layout;
 pub mod mouse;
 pub mod panes;
+pub mod plot;
 pub mod theme;
 
 use ratatui::Frame;
@@ -39,11 +40,24 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         _ if stacked => (cyclic_rows + rules_rows).min(12),
         _ => cyclic_rows.max(rules_rows),
     };
-    let frames = layout::split(area, band_height);
+    let mut frames = layout::split(area, band_height);
+    // The plot borrows the lower part of the receive area, which is the pane
+    // that absorbs spare height anyway.
+    let plot_area = if app.plot.show {
+        let parts = ratatui::layout::Layout::vertical([
+            ratatui::layout::Constraint::Percentage(40),
+            ratatui::layout::Constraint::Min(6),
+        ])
+        .split(frames.rx);
+        frames.rx = parts[0];
+        Some(parts[1])
+    } else {
+        None
+    };
     let (cyclic_area, rules_area) =
         layout::split_band(frames.band, app.show_cyclic_panel, app.show_rules_panel);
     let visible_count = app.visible_messages().len();
-    let rx_count = app.rx.len();
+    let rx_count = app.visible_rx().len();
     let cyclic_count = app.cyclic.len();
     let rules_count = app.rules.rules.len();
     app.layout = layout::LayoutMap {
@@ -102,6 +116,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     panes::messages(f, frames.messages, app);
     panes::signals(f, frames.signals, app);
     panes::rx(f, frames.rx, app);
+    if let Some(rect) = plot_area {
+        plot::draw(f, rect, app);
+    }
     if app.show_cyclic_panel {
         panes::cyclic_panel(f, cyclic_area, app);
     }
@@ -114,7 +131,22 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     panes::status(f, frames.status, app);
     panes::hints(f, frames.hints, app);
 
+    // Drawn under whatever picker or prompt it opened, so the form stays in
+    // view while a field is being chosen.
+    if let Some(ed) = &app.editor {
+        let w = area.width.saturating_sub(8).clamp(40, 90);
+        let h = (panes::editor_height(ed) + 2).min(area.height.saturating_sub(2));
+        let rect = layout::centred(area, w, h);
+        f.render_widget(Clear, rect);
+        let file = app.rules.path.as_ref().map_or_else(
+            || crate::rules::load::DEFAULT_NAME.to_string(),
+            |_| app.rules.label(),
+        );
+        panes::editor(f, rect, ed, matches!(app.mode, Mode::Editor), &file);
+    }
+
     match &app.mode {
+        Mode::Editor => {}
         Mode::Prompt(p) => panes::prompt(f, frames.status, p),
         Mode::Picker(p) => {
             let rect = layout::centred(area, 72, p.rows.len() as u16 + 2);
@@ -140,5 +172,76 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             panes::help(f, rect);
         }
         Mode::Normal => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::app::action::{Action, Pane};
+    use crate::config::Config;
+    use crate::transport::{Frame, Payload};
+
+    fn screen(app: &mut App) -> String {
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
+    /// The new views draw from real state without panicking, and show what
+    /// they are for.
+    #[test]
+    fn plot_editor_and_search_render() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut app = App::new(tx, Config::default());
+        app.load_dbc(std::path::Path::new("examples/demo.dbc"));
+        let status = app
+            .db
+            .messages
+            .iter()
+            .find(|m| m.name == "MotorStatus")
+            .unwrap();
+        let (id, sigs) = (status.id, status.signals.clone());
+        let now = Instant::now();
+        for i in 0..50u8 {
+            let at = now - Duration::from_millis(100 * (50 - i as u64));
+            let frame = Frame::new(id, Payload::new(&[i, i / 2, 0, 0, 0, 0, 0, 0]));
+            app.on_bus_event(crate::bus::event::Event::Rx(frame, at));
+            if i == 0 {
+                for s in &sigs[..2] {
+                    app.plot.toggle("MotorStatus", &s.name, &s.unit);
+                }
+                app.plot.show = true;
+            }
+        }
+        let text = screen(&mut app);
+        assert!(text.contains("plot  last"), "plot missing");
+        assert!(text.contains("MotorStatus."), "legend missing");
+
+        app.pane = Pane::Rx;
+        app.update(Action::BeginFilter);
+        for c in "motor".chars() {
+            app.update(Action::PromptChar(c));
+        }
+        app.update(Action::PromptSubmit);
+        let text = screen(&mut app);
+        assert!(text.contains("/motor"), "search not shown");
+
+        app.update(Action::NewRule);
+        let text = screen(&mut app);
+        assert!(text.contains("new rule") && text.contains("+ add a condition"));
     }
 }

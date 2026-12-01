@@ -7,8 +7,10 @@
 pub mod action;
 mod cursor;
 mod detail;
+pub mod editor;
 mod messages;
 mod picker;
+pub mod plot;
 mod prompt;
 mod reactions;
 pub mod rx_table;
@@ -36,9 +38,14 @@ use rx_table::RxTable;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PromptKind {
     Filter,
+    /// The receive-table search, same behaviour as `Filter` on another list.
+    RxFilter,
     SignalValue,
     Period,
     RawSend,
+    /// The rule editor's name field, and its values and periods.
+    EditorName,
+    EditorNumber,
 }
 
 pub struct Prompt {
@@ -60,7 +67,13 @@ pub enum PickerKind {
     Interface(Vec<TransportSpec>),
     /// A chosen adapter waiting on a bitrate before we open it.
     Bitrate(TransportSpec),
+    /// Then on a CAN FD data bitrate, or classic CAN.
+    DataBitrate(TransportSpec),
     Dbc(Vec<PathBuf>),
+    /// The signals of one message, toggled into the plot one by one.
+    Plot(String),
+    /// One step of building a rule condition or action.
+    Editor(editor::Step),
 }
 
 pub struct Picker {
@@ -74,6 +87,21 @@ pub struct Picker {
     /// Set on the launch DBC picker when the interface still needs choosing,
     /// so the two chain. Clear when `--interface` already settled it.
     pub then_interface: bool,
+    /// Typed text narrowing the rows, for lists too long to scroll through.
+    /// Only filterable pickers take it; the others keep j/k for moving.
+    pub query: String,
+    pub filterable: bool,
+}
+
+impl Picker {
+    /// Indices into `rows` that match the query, in order. `index` points into
+    /// this list, not into `rows`.
+    pub fn visible(&self) -> Vec<usize> {
+        let needle = self.query.to_lowercase();
+        (0..self.rows.len())
+            .filter(|&i| needle.is_empty() || self.rows[i].label.to_lowercase().contains(&needle))
+            .collect()
+    }
 }
 
 pub enum Mode {
@@ -82,6 +110,9 @@ pub enum Mode {
     Picker(Picker),
     /// One row shown in full, for when a pane had to cut it short.
     Detail(Detail),
+    /// The rule editor form; its state is `App::editor`, which outlives the
+    /// pickers and prompts opened from it.
+    Editor,
     Help,
 }
 
@@ -143,6 +174,7 @@ pub struct App {
     pub sig_scroll: Scroll,
     pub rx_scroll: Scroll,
     pub filter: String,
+    pub rx_filter: String,
 
     pub mode: Mode,
     /// A count typed before a motion, e.g. the `12` of `12j`.
@@ -171,6 +203,14 @@ pub struct App {
     pub rules_index: usize,
     pub rules_scroll: Scroll,
 
+    pub plot: plot::Plot,
+    pub editor: Option<editor::Editor>,
+    /// A rule `d` was pressed on once; a second `d` deletes it.
+    confirm_delete: Option<usize>,
+
+    /// The file the bus thread is logging to, as it last reported.
+    pub logging: Option<PathBuf>,
+
     pub config: Config,
     pub mouse: bool,
     pub should_quit: bool,
@@ -192,6 +232,7 @@ impl App {
             sig_scroll: Scroll::default(),
             rx_scroll: Scroll::default(),
             filter: String::new(),
+            rx_filter: String::new(),
             mode: Mode::Normal,
             count: None,
             explicit_count: None,
@@ -211,6 +252,10 @@ impl App {
             show_rules_panel: false,
             rules_index: 0,
             rules_scroll: Scroll::default(),
+            plot: plot::Plot::default(),
+            editor: None,
+            confirm_delete: None,
+            logging: None,
             mouse: config.mouse,
             config,
             should_quit: false,
@@ -220,7 +265,14 @@ impl App {
 
     pub fn on_bus_event(&mut self, event: Event) {
         match event {
-            Event::Rx(frame, at) => self.rx.record(&frame, at, &self.db),
+            Event::Rx(frame, at) => {
+                self.rx.record(&frame, at, &self.db);
+                if !self.plot.series.is_empty()
+                    && let Some(row) = self.rx.get(crate::canid::key(frame.id))
+                {
+                    self.plot.record(&row.name, &row.values, at);
+                }
+            }
             Event::Connected { spec, who, resumed } => {
                 self.link = Link::Up;
                 self.link_label = who.clone();
@@ -264,6 +316,18 @@ impl App {
                 self.status = format!("reconnecting… (attempt {attempt})");
             }
             Event::BusError(e) => self.last_error = Some(e),
+            Event::Logging(path) => {
+                self.status = match (&path, &self.logging) {
+                    (Some(p), _) => format!("logging to {}, F8 stops", p.display()),
+                    (None, Some(old)) => format!(
+                        "log saved: {} ({} frames)",
+                        old.display(),
+                        self.stats.logged
+                    ),
+                    (None, None) => "logging stopped".into(),
+                };
+                self.logging = path;
+            }
             Event::Stats(s) => self.stats = s,
         }
     }
@@ -273,6 +337,7 @@ impl App {
             Mode::Prompt(_) => return self.update_prompt(action),
             Mode::Picker(_) => return self.update_picker(action),
             Mode::Detail(_) => return self.update_detail(action),
+            Mode::Editor => return self.update_editor(action),
             Mode::Help => {
                 if !matches!(action, Action::None) {
                     self.mode = Mode::Normal;
@@ -304,6 +369,7 @@ impl App {
             _ => {}
         }
         let count = self.take_count();
+        let confirm_delete = self.confirm_delete.take();
 
         match action {
             Action::None => {}
@@ -355,13 +421,20 @@ impl App {
             Action::BeginFilter => {
                 // Start empty: re-filtering is nearly always a fresh search, and
                 // editing the old text meant cancelling and retyping anyway.
-                self.filter_before = std::mem::take(&mut self.filter);
-                self.msg_index = 0;
-                self.msg_scroll = Scroll {
-                    offset: 0,
-                    follow: true,
-                };
-                self.prompt(PromptKind::Filter, "filter:".into(), String::new());
+                // The receive pane searches its own rows; every other pane
+                // filters the message list.
+                if self.pane == Pane::Rx {
+                    self.filter_before = std::mem::take(&mut self.rx_filter);
+                    self.prompt(
+                        PromptKind::RxFilter,
+                        "search received:".into(),
+                        String::new(),
+                    );
+                } else {
+                    self.filter_before = std::mem::take(&mut self.filter);
+                    self.prompt(PromptKind::Filter, "filter:".into(), String::new());
+                }
+                self.reset_filtered_cursor();
             }
             Action::Inspect => self.inspect(),
             Action::BeginEditSignal => {
@@ -390,7 +463,15 @@ impl App {
                     "cyclic panel closed".into()
                 };
             }
-            Action::StopSelectedCyclic => self.stop_selected_cyclic(),
+            Action::DeleteSelected => match self.pane {
+                Pane::Rules => {
+                    let again = confirm_delete == Some(self.rules_index);
+                    self.delete_selected_rule(again);
+                }
+                _ => self.stop_selected_cyclic(),
+            },
+            Action::NewRule => self.new_rule(),
+            Action::EditRule => self.edit_rule(),
             Action::ToggleRulesPanel => {
                 self.show_rules_panel = !self.show_rules_panel;
                 if !self.show_rules_panel && self.pane == Pane::Rules {
@@ -406,6 +487,33 @@ impl App {
                 };
             }
             Action::ReloadRules => self.reload_rules(),
+            Action::Plot => self.plot_selected(),
+            Action::TogglePlot => {
+                self.plot.show = !self.plot.show;
+                self.status = if self.plot.show {
+                    "plot shown: P adds signals, + - zoom".into()
+                } else {
+                    "plot hidden; its signals keep recording".into()
+                };
+            }
+            Action::PlotZoom(step) => {
+                self.plot.zoom(step);
+                self.status = format!("plot window {} s", self.plot.window().as_secs());
+            }
+            Action::ToggleLog => {
+                if self.logging.is_some() {
+                    self.send_command(Command::StopLog);
+                } else {
+                    // shortcut: named by Unix time, not a calendar date, to
+                    // avoid a date dependency; it still sorts by age.
+                    let secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let path = PathBuf::from(format!("tuican-{secs}.log"));
+                    self.status = format!("starting log {}", path.display());
+                    self.send_command(Command::StartLog(path));
+                }
+            }
             Action::SendOnce => self.send_once(),
             Action::ToggleCyclic => self.toggle_cyclic(),
             Action::StopAllCyclic => {

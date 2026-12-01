@@ -20,6 +20,9 @@ pub struct RxRow {
     /// Smoothed inter-arrival time; 0 until the second frame arrives.
     pub period_ms: f64,
     pub data: Payload,
+    /// Set when the last frame was CAN FD, and whether it switched bitrate.
+    pub fd: bool,
+    pub brs: bool,
     pub decoded: String,
     /// The same signals as numbers, for the rules engine to test against.
     pub values: HashMap<String, f64>,
@@ -45,17 +48,28 @@ impl RxTable {
         self.rows.len()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &RxRow> {
-        self.rows.values()
-    }
-
-    /// The row at a cursor position, in the same order the pane shows them.
-    pub fn row(&self, index: usize) -> Option<&RxRow> {
-        self.rows.values().nth(index)
+    pub fn get(&self, key: u32) -> Option<&RxRow> {
+        self.rows.get(&key)
     }
 
     pub fn clear(&mut self) {
         self.rows.clear();
+    }
+
+    /// Rows matching a search on name, hex id or decoded text, in pane order.
+    pub fn matching(&self, query: &str) -> Vec<&RxRow> {
+        if query.is_empty() {
+            return self.rows.values().collect();
+        }
+        let needle = query.to_lowercase();
+        self.rows
+            .values()
+            .filter(|r| {
+                r.name.to_lowercase().contains(&needle)
+                    || canid::display(r.id).to_lowercase().contains(&needle)
+                    || r.decoded.to_lowercase().contains(&needle)
+            })
+            .collect()
     }
 
     /// The current value of a signal on a received message, by name.
@@ -80,6 +94,8 @@ impl RxTable {
                 row.last_seen = at;
                 row.count += 1;
                 row.data = frame.data;
+                row.fd = frame.fd;
+                row.brs = frame.brs;
                 row.decoded = decoded;
                 row.values = values;
                 row.name = name;
@@ -96,6 +112,8 @@ impl RxTable {
                         last_seen: at,
                         period_ms: 0.0,
                         data: frame.data,
+                        fd: frame.fd,
+                        brs: frame.brs,
                         decoded,
                         values,
                     },
@@ -128,6 +146,8 @@ impl RxTable {
                         last_seen: Instant::now(),
                         period_ms: 0.0,
                         data: Payload::new(&[]),
+                        fd: false,
+                        brs: false,
                         decoded: String::new(),
                         values,
                     },
@@ -140,11 +160,7 @@ impl RxTable {
     /// Losing the rate history on a DBC swap would be a needless annoyance.
     pub fn redecode(&mut self, db: &Database) {
         for row in self.rows.values_mut() {
-            let frame = Frame {
-                id: row.id,
-                data: row.data,
-                echo: false,
-            };
+            let frame = Frame::new(row.id, row.data);
             let (name, known, decoded, values) = describe(&frame, db);
             row.name = name;
             row.known = known;
@@ -173,5 +189,24 @@ fn describe(frame: &Frame, db: &Database) -> (String, bool, String, HashMap<Stri
             frame.data.hex(),
             HashMap::new(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_matches_name_id_and_decoded_text() {
+        let mut t = RxTable::default();
+        t.set_for_test("MotorStatus", "ready", 1.0);
+        t.set_for_test("BatteryStatus", "soc", 80.0);
+        t.rows.values_mut().next().unwrap().decoded = "ready=Ready (1)".into();
+
+        assert_eq!(t.matching("").len(), 2);
+        assert_eq!(t.matching("motor").len(), 1);
+        assert_eq!(t.matching("0x10").len(), 2, "hex id search");
+        assert_eq!(t.matching("READY").len(), 1, "decoded text, any case");
+        assert_eq!(t.matching("nothing").len(), 0);
     }
 }
