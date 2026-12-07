@@ -16,7 +16,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 
-use crate::transport::{self, Frame, Transport, TransportSpec, candump};
+use crate::flash::{self, FlashError};
+use crate::transport::{self, Frame, Transport, TransportError, TransportSpec, candump};
 use command::Command;
 use cyclic::Cyclic;
 use event::{Event, Stats};
@@ -135,6 +136,9 @@ impl Bus {
             Command::ClearAllCyclic => self.cyclic.clear(),
             Command::StartLog(path) => self.start_log(path),
             Command::StopLog => self.stop_log(),
+            Command::Flash { firmware, options } => self.flash(&firmware, &options),
+            // Only meaningful while a flash runs; see `flash`.
+            Command::CancelFlash => {}
             Command::Shutdown => self.running = false,
         }
     }
@@ -267,6 +271,61 @@ impl Bus {
         }
     }
 
+    /// Run a flash job to the end, on the adapter we already hold. This blocks
+    /// the loop on purpose: nothing else should talk on the bus meanwhile.
+    fn flash(&mut self, fw: &flash::Firmware, opts: &flash::Options) {
+        let Some(mut t) = self.transport.take() else {
+            self.emit(Event::FlashDone(Err("not connected".into())));
+            return;
+        };
+        let (commands, events) = (self.commands.clone(), self.events.clone());
+        // Commands that arrive meanwhile run afterwards, in order.
+        let mut deferred = Vec::new();
+        let mut shown: Option<(flash::Phase, Instant)> = None;
+        let mut progress = |p: flash::Progress| {
+            let now = Instant::now();
+            if shown.is_none_or(|(phase, at)| phase != p.phase || now - at >= STATS_EVERY / 2) {
+                let _ = events.send(Event::Flash(p));
+                shown = Some((p.phase, now));
+            }
+            let mut go = true;
+            for cmd in commands.try_iter() {
+                match cmd {
+                    Command::CancelFlash => go = false,
+                    Command::Shutdown => {
+                        go = false;
+                        deferred.push(cmd);
+                    }
+                    other => deferred.push(other),
+                }
+            }
+            go
+        };
+        let result = flash::run(
+            &mut Wire {
+                bus: self,
+                inner: t.as_mut(),
+            },
+            fw,
+            opts,
+            &mut progress,
+        );
+        self.transport = Some(t);
+        self.cyclic.rearm(Instant::now());
+        let lost = matches!(
+            result,
+            Err(FlashError::Transport(TransportError::Disconnected))
+        );
+        self.emit(Event::FlashDone(result.map_err(|e| e.to_string())));
+        if lost {
+            self.lost_link();
+        }
+        self.report_now();
+        for cmd in deferred {
+            self.handle(cmd);
+        }
+    }
+
     fn report(&mut self) {
         if self.stats_sent.elapsed() >= STATS_EVERY {
             self.report_now();
@@ -331,6 +390,39 @@ impl Bus {
     fn emit(&self, event: Event) {
         // A closed channel means the UI is already gone; nothing to do about it.
         let _ = self.events.send(event);
+    }
+}
+
+/// The adapter as a flash job sees it: still counted and logged, so a log
+/// taken during a flash shows every packet both ways.
+struct Wire<'a> {
+    bus: &'a mut Bus,
+    inner: &'a mut dyn Transport,
+}
+
+impl Transport for Wire<'_> {
+    fn send(&mut self, frame: &Frame) -> Result<(), TransportError> {
+        self.inner.send(frame)?;
+        self.bus.stats.tx += 1;
+        self.bus.log(frame, true);
+        Ok(())
+    }
+
+    fn recv(&mut self, timeout: Duration) -> Result<Option<Frame>, TransportError> {
+        let got = self.inner.recv(timeout)?;
+        match &got {
+            Some(f) if f.echo => self.bus.stats.tx_echo += 1,
+            Some(f) => {
+                self.bus.stats.rx += 1;
+                self.bus.log(f, false);
+            }
+            None => {}
+        }
+        Ok(got)
+    }
+
+    fn describe(&self) -> String {
+        self.inner.describe()
     }
 }
 
@@ -424,6 +516,59 @@ mod tests {
             .max()
             .unwrap_or(0);
         assert!(tx > 5, "periodic sends did not resume (tx = {tx})");
+    }
+
+    /// With no bootloader answering, a flash waits until cancelled; what was
+    /// asked for meanwhile runs afterwards rather than mid-flash.
+    #[test]
+    fn a_flash_waits_for_the_bootloader_until_cancelled() {
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let (evt_tx, evt_rx) = crossbeam_channel::unbounded();
+        let handle = spawn(cmd_rx, evt_tx);
+
+        cmd_tx
+            .send(Command::Connect(TransportSpec::Virtual))
+            .unwrap();
+        cmd_tx
+            .send(Command::Flash {
+                firmware: flash::Firmware {
+                    segments: vec![flash::srec::Segment {
+                        addr: 0,
+                        data: vec![1, 2, 3],
+                    }],
+                },
+                options: Box::default(),
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        cmd_tx
+            .send(Command::Send {
+                id: canid::make(0x123, false).unwrap(),
+                data: Payload::new(&[0xAA]),
+            })
+            .unwrap();
+        cmd_tx.send(Command::CancelFlash).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        cmd_tx.send(Command::Shutdown).unwrap();
+        handle.join().unwrap();
+
+        let events: Vec<Event> = evt_rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Flash(flash::Progress {
+                phase: flash::Phase::Connecting,
+                ..
+            })
+        )));
+        let done = events
+            .iter()
+            .position(|e| matches!(e, Event::FlashDone(Err(m)) if m == "cancelled"))
+            .expect("cancelled flash reported");
+        let echoed = events
+            .iter()
+            .position(|e| matches!(e, Event::Rx(f, _) if canid::raw(f.id) == 0x123))
+            .expect("the send made while flashing still happened");
+        assert!(echoed > done, "it went out during the flash");
     }
 
     /// Everything that crosses the wire, both ways, ends up in the log.

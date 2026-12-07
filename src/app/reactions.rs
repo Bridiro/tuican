@@ -59,7 +59,8 @@ impl App {
     /// Repeats until nothing new fires, so a rule that reacts to a signal
     /// another rule just set runs in the same tick rather than a frame later.
     pub fn run_rules(&mut self) {
-        if self.rules.is_empty() {
+        // Nothing may join the bus while a board is being flashed.
+        if self.rules.is_empty() || self.flashing() {
             return;
         }
         for pass in 0..rules::MAX_PASSES {

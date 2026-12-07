@@ -121,6 +121,7 @@ to the terminal size, including stacking the panes when the window is narrow.
 | `F7` | reload the rules file |
 | `F8` | start or stop logging every frame to a `.log` file |
 | `F9` | show or hide the plot |
+| `F` | flash a board's OpenBLT bootloader from an `.srec` file |
 | `?` | key help |
 | `q` | quit |
 
@@ -218,6 +219,47 @@ Only raw frames are stored; decoding happens when you look at them. Every
 bus, so the receive table, the plot and the rules all work on it. Or:
 `tuican --interface replay --channel session.log`.
 
+## Flashing (OpenBLT)
+
+Boards running the [OpenBLT](https://www.feaser.com/openblt/) bootloader can be
+flashed from tuican, over the adapter it is already using, on classic CAN or
+CAN FD. It speaks the same XCP protocol BootCommander does and takes the same
+options.
+
+In the TUI, `F` opens a form: the firmware (`.srec` files found under the
+working directory, or type a path), the request and response ids (pick a
+message from the loaded DBC, or type a hex id: eight digits mean extended),
+classic CAN or CAN FD frames, the connect mode, the timeouts t1 to t7, an
+optional seed/key library, and whether to start the new firmware afterwards.
+Choose `flash` and it waits for the bootloader, erases, programs and resets the
+board, with a progress bar; `esc` cancels. While it runs, periodic sends and
+rules pause, so nothing else talks to the board. An `F8` log taken meanwhile
+records every packet. The fields are remembered for next time.
+
+From the command line, with no TUI (exits non-zero on failure):
+
+```
+tuican flash app.srec --interface gs_usb --bitrate 500000
+tuican flash app.srec --interface socketcan --channel can0 --fd
+tuican flash app.srec --interface gs_usb --bitrate 500000 --data-bitrate 2000000 \
+    --tid 667 --rid 7e1 --connect-mode 0 --t4 20000 --seed-key ./libseednkey.so
+tuican flash app.srec --last     # the adapter of the previous session
+```
+
+| BootCommander | tuican flash |
+|---|---|
+| `-tid` / `-rid` / `-xid` | `--tid` / `--rid` / `--xid` |
+| `-b` / `-bd` | `--bitrate` / `--data-bitrate` (or `--fd` on SocketCAN) |
+| `-cm` | `--connect-mode` |
+| `-t1` .. `-t7` | `--t1` .. `--t7`, same defaults |
+| `-sk` | `--seed-key` (the same library, `XCP_ComputeKeyFromSeed`) |
+| `-ns` / `-sm` | `--no-start` / `--quiet` |
+
+It waits for the bootloader as long as it takes, sending CONNECT every t6
+(50 ms), so start it and then reset the board, or let a running application
+jump to its bootloader when it sees the CONNECT. A failed flash leaves the
+bootloader in place: flash again.
+
 ## Adapters
 
 One is live at a time, and `F4` switches without restarting.
@@ -271,13 +313,14 @@ tuican --interface gs_usb --bitrate 1000000
 tuican --interface gs_usb --channel 1 --bitrate 500000 --data-bitrate 2000000
 tuican --interface replay --channel tuican-1700000000.log
 tuican --last                    # reconnect to the previous session, no pickers
+tuican flash app.srec --interface gs_usb --bitrate 500000   # see Flashing
 ```
 
 ## Notes
 
 - Logs go to a file, never the screen. Run `RUST_LOG=debug tuican`, then read
   `tuican.log` under your platform's state directory.
-- Config (last interface, bitrate, DBC, rules file, mouse setting) lives in
+- Config (last interface, bitrate, DBC, rules file, mouse setting, flash form) lives in
   `tuican/config.toml` under your platform's config directory.
 
 ## Status

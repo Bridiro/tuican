@@ -103,6 +103,8 @@ pub enum Action {
     TogglePlot,
     /// Widen (+1) or narrow (-1) the plot's time window.
     PlotZoom(i32),
+    /// Open the flash form.
+    Flash,
     /// Show the row under the cursor in full.
     Inspect,
 

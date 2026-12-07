@@ -27,5 +27,12 @@ pub enum Command {
     /// Write every frame, both directions, to this file until `StopLog`.
     StartLog(std::path::PathBuf),
     StopLog,
+    /// Flash a board running the OpenBLT bootloader. Periodic sends pause and
+    /// received frames are not reported until it ends.
+    Flash {
+        firmware: crate::flash::Firmware,
+        options: Box<crate::flash::Options>,
+    },
+    CancelFlash,
     Shutdown,
 }

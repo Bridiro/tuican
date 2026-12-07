@@ -10,6 +10,7 @@ mod canid;
 mod cli;
 mod config;
 mod dbc;
+mod flash;
 mod rules;
 mod transport;
 mod ui;
@@ -62,6 +63,9 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let _log_guard = init_logging();
+    if let Some(cli::Command::Flash(flash_args)) = &args.command {
+        return flash_cli(&args, flash_args);
+    }
 
     let mut config = Config::load();
     if let Some(b) = args.bitrate {
@@ -172,6 +176,93 @@ fn spec_from_args(args: &cli::Cli) -> Option<TransportSpec> {
         }
         _ => None,
     }
+}
+
+/// `tuican flash`: the flash job straight on an adapter, progress on stderr.
+fn flash_cli(args: &cli::Cli, f: &cli::FlashArgs) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+
+    use anyhow::Context;
+
+    let fw = flash::Firmware::load(&f.firmware)?;
+    let config = Config::load();
+    let spec = spec_from_args(args)
+        .or_else(|| {
+            let last = args.last.then(|| config.interface.clone()).flatten()?;
+            Some(last.with_bitrate(args.bitrate.unwrap_or(config.bitrate)))
+        })
+        .context("which adapter? Pass --interface (and --channel, --bitrate), or --last")?;
+    let id = |raw| canid::make(raw, f.xid).with_context(|| format!("{raw:X} is not a CAN id"));
+    let ms = |v: Option<u64>, d: Duration| v.map_or(d, Duration::from_millis);
+    let t = flash::Timeouts::default();
+    let options = flash::Options {
+        tx_id: id(f.tid)?,
+        rx_id: id(f.rid)?,
+        fd: f.fd || args.data_bitrate.is_some() || spec.data_bitrate().is_some(),
+        connect_mode: f.connect_mode,
+        timeouts: flash::Timeouts {
+            t1: ms(f.t1, t.t1),
+            t3: ms(f.t3, t.t3),
+            t4: ms(f.t4, t.t4),
+            t5: ms(f.t5, t.t5),
+            t6: ms(f.t6, t.t6),
+            t7: ms(f.t7, t.t7),
+        },
+        seed_key: f.seed_key.clone(),
+        start: !f.no_start,
+    };
+    let mut link = transport::spec::open(&spec)?;
+
+    let say = |text: String| {
+        if !f.quiet {
+            eprintln!("{text}");
+        }
+    };
+    say(format!(
+        "{}: {} segment(s), {} bytes, via {}{}",
+        f.firmware.display(),
+        fw.segments.len(),
+        fw.total(),
+        link.describe(),
+        if options.fd { ", CAN FD" } else { "" }
+    ));
+    // On a terminal one line per phase counts up; in a pipe each phase is
+    // one line, so logs stay readable.
+    let live = !f.quiet && std::io::stderr().is_terminal();
+    let mut phase = None;
+    let mut shown = u64::MAX;
+    let started = Instant::now();
+    let result = flash::run(link.as_mut(), &fw, &options, &mut |p| {
+        if phase != Some(p.phase) {
+            if live && phase.is_some() {
+                eprintln!();
+            }
+            phase = Some(p.phase);
+            shown = u64::MAX;
+            if p.phase == flash::Phase::Connecting {
+                say("waiting for the bootloader; reset the board if it does not answer".into());
+            } else if !live {
+                say(p.phase.label().into());
+            }
+        }
+        if live && p.total > 0 {
+            let pct = p.done * 100 / p.total;
+            if pct != shown {
+                shown = pct;
+                eprint!("\r{:<12} {pct:>3}%", p.phase.label());
+            }
+        } else if live && p.phase != flash::Phase::Connecting && shown == u64::MAX {
+            shown = 0;
+            eprint!("{}", p.phase.label());
+        }
+        true
+    });
+    if live && phase.is_some() {
+        eprintln!();
+    }
+    result.with_context(|| format!("flashing {}", f.firmware.display()))?;
+    say(format!("done in {:.1} s", started.elapsed().as_secs_f64()));
+    Ok(())
 }
 
 fn run(

@@ -137,8 +137,6 @@ fn cycle_time(dbc: &Dbc, id: MessageId) -> Option<u32> {
 /// deep. Three levels because the common layout is `dbc/<network>/<name>.dbc`,
 /// which a one-level scan misses entirely.
 pub fn discover(root: &Path) -> Vec<PathBuf> {
-    const MAX_DEPTH: usize = 3;
-    const MAX_RESULTS: usize = 200;
     /// Directories that never hold a hand-written DBC but can hold thousands
     /// of files.
     const SKIP: &[&str] = &[
@@ -150,10 +148,20 @@ pub fn discover(root: &Path) -> Vec<PathBuf> {
         ".venv",
         "__pycache__",
     ];
+    find(root, &["dbc"], SKIP)
+}
 
-    fn is_dbc(p: &Path) -> bool {
-        p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dbc"))
-    }
+/// Files under `root` with one of `extensions`, a few levels deep, skipping
+/// hidden directories and the ones named in `skip`.
+pub fn find(root: &Path, extensions: &[&str], skip: &[&str]) -> Vec<PathBuf> {
+    const MAX_DEPTH: usize = 3;
+    const MAX_RESULTS: usize = 200;
+
+    let wanted = |p: &Path| {
+        p.is_file()
+            && p.extension()
+                .is_some_and(|e| extensions.iter().any(|x| e.eq_ignore_ascii_case(x)))
+    };
 
     let mut found = Vec::new();
     let mut frontier = vec![root.to_path_buf()];
@@ -168,10 +176,10 @@ pub fn discover(root: &Path) -> Vec<PathBuf> {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 if path.is_dir() {
-                    if !name.starts_with('.') && !SKIP.contains(&name.as_ref()) {
+                    if !name.starts_with('.') && !skip.contains(&name.as_ref()) {
                         next.push(path);
                     }
-                } else if is_dbc(&path) && found.len() < MAX_RESULTS {
+                } else if wanted(&path) && found.len() < MAX_RESULTS {
                     found.push(path);
                 }
             }
