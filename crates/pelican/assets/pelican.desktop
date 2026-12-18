@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=pelican
+GenericName=CAN bench
+Comment=Send, watch, plot and flash over CAN
+Exec=pelican %F
+Icon=pelican
+Terminal=false
+Categories=Development;Electronics;Engineering;
+StartupWMClass=pelican

@@ -21,13 +21,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       # No system packages installed on purpose: this is the bare-machine
-      # path, where libusb has to be built from source.
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --all-features
-      - run: cargo test --all-features
-      - run: cargo build --release
+      # path, where libusb has to be built from source. pelican has its own
+      # jobs below, because gpui needs desktop libraries on Linux.
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p toucanet -p tuican --all-targets --all-features
+      - run: cargo test -p toucanet -p tuican --all-features
+      - run: cargo build -p tuican --release
       - name: Build with libusb compiled in
-        run: cargo build --features vendored-libusb
+        run: cargo build -p tuican --features vendored-libusb
 
   system-libusb:
     name: link against system libusb
@@ -39,9 +40,31 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y libusb-1.0-0-dev pkg-config
-      - run: cargo build --release
+      - run: cargo build -p tuican --release
       - name: Confirm it linked the system copy
         run: ldd target/release/tuican | grep -q libusb-1.0
+
+  pelican:
+    name: pelican (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Desktop libraries gpui builds against
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev
+      - run: cargo clippy -p pelican --all-targets
+      - run: cargo test -p pelican
 
   msrv:
     name: minimum supported rust version
@@ -57,7 +80,8 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --all-features
+      # pelican follows gpui, which tracks the latest stable compiler.
+      - run: cargo check -p toucanet -p tuican --all-features
 
   # 64-bit Raspberry Pi (3, 4, 5). Built with Zig as the C cross-compiler, the
   # same way the README describes, and uploaded so any run on master yields a
@@ -83,7 +107,7 @@ jobs:
       # No udev: libusb is linked statically and the binary then needs nothing
       # installed on the board beyond libc. See the README.
       - run: >
-          cargo zigbuild --release
+          cargo zigbuild -p tuican --release
           --target aarch64-unknown-linux-gnu.2.31
           --no-default-features --features vendored-libusb
 

@@ -1,0 +1,33 @@
+[package]
+name = "toucanet"
+description = "The CAN engine behind tuican and pelican: adapters, DBC decoding, rules, logging, replay and OpenBLT flashing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["can", "canbus", "dbc", "socketcan", "openblt"]
+categories = ["embedded", "hardware-support"]
+
+[features]
+# Compile libusb in rather than linking the system copy, so a distributed
+# binary never depends on a shared library the user may not have.
+vendored-libusb = ["rusb/vendored"]
+
+[dependencies]
+anyhow.workspace = true
+can-dbc = "10.0.0"
+crossbeam-channel.workspace = true
+embedded-can.workspace = true
+libloading = "0.9.1"
+rusb = "0.9.4"
+serde.workspace = true
+serialport = { version = "4.10.1", default-features = false }
+thiserror = "2.0.20"
+toml.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+socketcan = "4.0.0"

@@ -6,6 +6,16 @@
 
 ![tuican showing the message list, signal editor and live receive table](assets/screenshot.svg)
 
+tuican has two siblings in this repository, built on the same engine:
+
+| | crate | what it is |
+|---|---|---|
+| <img src="assets/logo.png" width="32" alt=""> | [`tuican`](crates/tuican) | this terminal bench |
+| <img src="assets/pelican.png" width="32" alt=""> | [`pelican`](crates/pelican) | the same bench as a desktop app, with plots and a graph editor for rules |
+| <img src="assets/toucanet.png" width="32" alt=""> | [`toucanet`](crates/toucanet) | the engine both use: adapters, DBC, rules, logging, replay, OpenBLT flashing |
+
+DBCs, rules files and logs work the same in both apps.
+
 ## Install
 
 Prebuilt binaries for macOS (Apple silicon and Intel), Linux x86_64 and 64-bit
@@ -33,7 +43,7 @@ Or from a clone:
 ```
 git clone https://github.com/Bridiro/tuican
 cd tuican
-cargo install --path .
+cargo install --path crates/tuican
 ```
 
 If libusb-1.0 development files are installed, tuican links them. If not,
@@ -49,7 +59,7 @@ as the C cross-compiler for libusb:
 ```
 cargo install cargo-zigbuild
 rustup target add aarch64-unknown-linux-gnu
-cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31 \
+cargo zigbuild -p tuican --release --target aarch64-unknown-linux-gnu.2.31 \
     --no-default-features --features vendored-libusb
 ```
 

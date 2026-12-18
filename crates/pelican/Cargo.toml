@@ -1,0 +1,40 @@
+[package]
+name = "pelican"
+description = "A desktop CAN bench: send, watch, plot, flash, and build reaction rules as a graph"
+version.workspace = true
+edition.workspace = true
+# No rust-version: gpui tracks the latest stable compiler, and so does pelican.
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["can", "canbus", "dbc", "gui", "gpui"]
+categories = ["embedded", "hardware-support", "gui"]
+
+[features]
+vendored-libusb = ["toucanet/vendored-libusb"]
+
+[dependencies]
+toucanet.workspace = true
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+directories.workspace = true
+embedded-can.workspace = true
+serde.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+gpui = "=0.3.0"
+# font-kit draws text on macOS; runtime_shaders avoids needing full Xcode's
+# metal compiler. wayland/x11 are the Linux backends. Each only affects its
+# own platform.
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+gpui-component = "=1.0.0"
+gpui-kit-assets = "=1.0.0"
+
+# Only to put the icon in the Dock when pelican runs outside an .app bundle
+# (cargo run, cargo install). Same versions gpui already builds.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
