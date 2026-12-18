@@ -103,7 +103,7 @@ to the terminal size, including stacking the panes when the window is narrow.
 | `H` / `M` / `L` | top, middle, bottom of the screen |
 | `/` | filter messages by name or hex id; in the receive pane, search it (name, id or decoded text) |
 | `enter` | edit the selected signal, or act on the panel row |
-| `i` | show the row under the cursor in full, wrapped over as many lines as it needs |
+| `i` | show the row under the cursor in full, wrapped over as many lines as it needs; on a received message, its cycle time (mean, jitter, min, max, last) |
 | `s` | send the selected message once |
 | `p` | start or stop sending it periodically |
 | `d` | stop the periodic send under the cursor; in the rules panel, delete the rule (press twice) |
@@ -229,7 +229,8 @@ options.
 In the TUI, `F` opens a form: the firmware (`.srec` files found under the
 working directory, or type a path), the request and response ids (pick a
 message from the loaded DBC, or type a hex id: eight digits mean extended),
-classic CAN or CAN FD frames, the connect mode, the timeouts t1 to t7, an
+classic CAN, CAN FD with or without bit rate switching, the connect mode, the
+timeouts t1 to t6, an
 optional seed/key library, and whether to start the new firmware afterwards.
 Choose `flash` and it waits for the bootloader, erases, programs and resets the
 board, with a progress bar; `esc` cancels. While it runs, periodic sends and
@@ -250,8 +251,9 @@ tuican flash app.srec --last     # the adapter of the previous session
 |---|---|
 | `-tid` / `-rid` / `-xid` | `--tid` / `--rid` / `--xid` |
 | `-b` / `-bd` | `--bitrate` / `--data-bitrate` (or `--fd` on SocketCAN) |
+| `-bd` equal to `-b` (FD, no BRS) | `--no-brs`, or a data bitrate equal to the bitrate |
 | `-cm` | `--connect-mode` |
-| `-t1` .. `-t7` | `--t1` .. `--t7`, same defaults |
+| `-t1` .. `-t7` | `--t1` .. `--t7`, same defaults (t7 is ignored by both) |
 | `-sk` | `--seed-key` (the same library, `XCP_ComputeKeyFromSeed`) |
 | `-ns` / `-sm` | `--no-start` / `--quiet` |
 
@@ -259,6 +261,14 @@ It waits for the bootloader as long as it takes, sending CONNECT every t6
 (50 ms), so start it and then reset the board, or let a running application
 jump to its bootloader when it sees the CONNECT. A failed flash leaves the
 bootloader in place: flash again.
+
+For CAN FD, the frames must match how the bootloader was built. Bit rate
+switching is used only when the data bitrate is above the nominal one, as
+BootCommander does; a bootloader built with `BOOT_COM_CAN_FD_BRS_BAUDRATE` 0
+needs `--no-brs` (or `CAN FD, no bit rate switch` in the form), and one built
+with BRS needs the same data bitrate on the adapter. Erasing goes 32 KiB at a
+time and writing 256 bytes at a time, each with its own address, as in
+BootCommander.
 
 ## Adapters
 

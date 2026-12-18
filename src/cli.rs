@@ -80,6 +80,11 @@ pub struct FlashArgs {
     #[arg(long)]
     pub fd: bool,
 
+    /// CAN FD frames without bit rate switching, for a bootloader built with
+    /// no BRS rate. Implied when --data-bitrate equals --bitrate.
+    #[arg(long)]
+    pub no_brs: bool,
+
     /// The byte sent with XCP CONNECT; some boards use it to pick a node.
     #[arg(long, value_name = "N", default_value_t = 0)]
     pub connect_mode: u8,
@@ -99,7 +104,7 @@ pub struct FlashArgs {
     /// Timeout of each connect attempt, ms [default: 50].
     #[arg(long, value_name = "MS")]
     pub t6: Option<u64>,
-    /// How long the target may stay busy, ms [default: 2000].
+    /// Accepted and ignored, as BootCommander does.
     #[arg(long, value_name = "MS")]
     pub t7: Option<u64>,
 

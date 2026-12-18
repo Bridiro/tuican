@@ -3,9 +3,9 @@
 //! This is the host side of the XCP subset OpenBLT speaks, run the way
 //! BootCommander runs it: connect (retrying until the bootloader answers),
 //! unlock with seed/key if the target asks for it, start programming, erase
-//! every segment of the image, program them, then end programming and reset
-//! the target into the new firmware. Written from the OpenBLT manual and the
-//! XCP 1.0 command set.
+//! every segment in 32 KiB chunks, program it in 256-byte chunks (each with
+//! its own SET_MTA), then end programming and reset the target into the new
+//! firmware, or disconnect and leave it in the bootloader.
 //!
 //! It drives a plain [`Transport`], so the same code runs inside the bus
 //! thread for the TUI and directly on an adapter for `tuican flash`.
@@ -36,7 +36,11 @@ const PROGRAM_RESET: u8 = 0xCF;
 const PROGRAM_MAX: u8 = 0xC9;
 const PID_RES: u8 = 0xFF;
 const PID_ERR: u8 = 0xFE;
-const ERR_CMD_BUSY: u8 = 0x10;
+const DISCONNECT: u8 = 0xFE;
+/// BootCommander's chunk sizes: one PROGRAM_CLEAR per 32 KiB keeps each erase
+/// within t4 on parts with big sectors, one SET_MTA per 256 bytes written.
+const ERASE_CHUNK: usize = 32 * 1024;
+const WRITE_CHUNK: usize = 256;
 /// The programming resource, in GET_STATUS protection bits and GET_SEED.
 const RESOURCE_PGM: u8 = 0x10;
 
@@ -53,7 +57,8 @@ pub struct Timeouts {
     pub t5: Duration,
     /// Each CONNECT attempt.
     pub t6: Duration,
-    /// How long a target may keep answering "busy" before we give up.
+    /// Accepted and unused, exactly as in BootCommander: OpenBLT never
+    /// answers "busy" over CAN.
     pub t7: Duration,
 }
 
@@ -77,9 +82,13 @@ pub struct Options {
     pub tx_id: Id,
     /// Target to host (`-rid`, 0x7E1 by default).
     pub rx_id: Id,
-    /// Send every packet as a CAN FD frame (with bit rate switching), as
-    /// OpenBLT expects when built for CAN FD.
+    /// Send every packet as a CAN FD frame, as OpenBLT expects when built
+    /// for CAN FD.
     pub fd: bool,
+    /// Switch to the data bitrate in FD frames. BootCommander does so only
+    /// when the data bitrate is above the nominal one; it must match the
+    /// bootloader's build (`BOOT_COM_CAN_FD_BRS_BAUDRATE` 0 means no BRS).
+    pub brs: bool,
     /// The byte sent with CONNECT (`-cm`); boards use it to pick a node.
     pub connect_mode: u8,
     pub timeouts: Timeouts,
@@ -96,6 +105,7 @@ impl Default for Options {
             tx_id: crate::canid::make(0x667, false).expect("valid id"),
             rx_id: crate::canid::make(0x7E1, false).expect("valid id"),
             fd: false,
+            brs: true,
             connect_mode: 0,
             timeouts: Timeouts::default(),
             seed_key: None,
@@ -166,7 +176,7 @@ fn err_name(code: u8) -> &'static str {
         0x26 => "page not valid",
         0x27 => "mode not valid",
         0x28 => "segment not valid",
-        0x29 => "wrong sequence",
+        0x29 => "wrong sequence (an info table check in the bootloader?)",
         0x30 => "memory overflow",
         0x31 => "generic error",
         0x32 => "verify failed",
@@ -221,33 +231,38 @@ fn run_with(
     let total = fw.total();
     let mut done = 0;
     for seg in &fw.segments {
-        s.tick(Phase::Erasing, done, total)?;
-        s.set_mta(seg.addr)?;
-        let mut p = vec![PROGRAM_CLEAR, 0, 0, 0];
-        p.extend(s.u32(seg.data.len() as u32));
-        s.command("PROGRAM_CLEAR", &p, opts.timeouts.t4)?;
-        done += seg.data.len() as u64;
+        for (i, chunk) in seg.data.chunks(ERASE_CHUNK).enumerate() {
+            s.tick(Phase::Erasing, done, total)?;
+            s.set_mta(seg.addr + (i * ERASE_CHUNK) as u32)?;
+            let mut p = vec![PROGRAM_CLEAR, 0, 0, 0];
+            p.extend(s.u32(chunk.len() as u32));
+            s.command("PROGRAM_CLEAR", &p, opts.timeouts.t4)?;
+            done += chunk.len() as u64;
+        }
     }
 
     done = 0;
+    let full = s.max_cto - 1;
     for seg in &fw.segments {
-        // The target moves its address along as it programs, so one SET_MTA
-        // per segment is enough.
-        s.set_mta(seg.addr)?;
-        let mut rest = &seg.data[..];
-        while !rest.is_empty() {
-            s.tick(Phase::Programming, done, total)?;
-            let full = s.max_cto - 1;
-            let (name, n, mut p) = if rest.len() >= full {
-                ("PROGRAM_MAX", full, vec![PROGRAM_MAX])
-            } else {
-                let n = rest.len().min(s.max_cto - 2);
-                ("PROGRAM", n, vec![PROGRAM, n as u8])
-            };
-            p.extend_from_slice(&rest[..n]);
-            s.command(name, &p, opts.timeouts.t5)?;
-            rest = &rest[n..];
-            done += n as u64;
+        for (i, chunk) in seg.data.chunks(WRITE_CHUNK).enumerate() {
+            s.set_mta(seg.addr + (i * WRITE_CHUNK) as u32)?;
+            // The odd remainder first, as PROGRAM, then whole PROGRAM_MAXes.
+            let (head, mut rest) = chunk.split_at(chunk.len() % full);
+            if !head.is_empty() {
+                s.tick(Phase::Programming, done, total)?;
+                let mut p = vec![PROGRAM, head.len() as u8];
+                p.extend_from_slice(head);
+                s.command("PROGRAM", &p, opts.timeouts.t5)?;
+                done += head.len() as u64;
+            }
+            while !rest.is_empty() {
+                s.tick(Phase::Programming, done, total)?;
+                let mut p = vec![PROGRAM_MAX];
+                p.extend_from_slice(&rest[..full]);
+                s.command("PROGRAM_MAX", &p, opts.timeouts.t5)?;
+                rest = &rest[full..];
+                done += full as u64;
+            }
         }
     }
 
@@ -258,6 +273,10 @@ fn run_with(
         // The target may reset before it gets to answer, so none is required.
         s.send(&[PROGRAM_RESET])?;
         s.wait(opts.timeouts.t5)?;
+    } else {
+        // Leaves the bootloader running; its answer does not matter.
+        s.send(&[DISCONNECT])?;
+        s.wait(opts.timeouts.t1)?;
     }
     Ok(())
 }
@@ -299,7 +318,7 @@ impl Session<'_> {
                 data: Payload::new(&padded),
                 echo: false,
                 fd: true,
-                brs: true,
+                brs: self.opts.brs,
             }
         } else {
             Frame {
@@ -331,33 +350,27 @@ impl Session<'_> {
         }
     }
 
-    /// Send a command and return its positive response. A target that says
-    /// it is busy gets the command again until `t7` runs out.
+    /// Send a command and return its positive response.
     fn command(
         &mut self,
         cmd: &'static str,
         packet: &[u8],
         timeout: Duration,
     ) -> Result<Payload, FlashError> {
-        let mut busy_since = None;
-        loop {
-            self.send(packet)?;
-            let res = self
-                .wait(timeout)?
-                .ok_or(FlashError::Timeout { cmd, timeout })?;
-            match (res[0], res.get(1).copied().unwrap_or(0)) {
-                (PID_RES, _) => return Ok(res),
-                (PID_ERR, ERR_CMD_BUSY)
-                    if busy_since.get_or_insert_with(Instant::now).elapsed()
-                        < self.opts.timeouts.t7 => {}
-                (PID_ERR, code) => return Err(FlashError::Refused { cmd, code }),
-                _ => {
-                    return Err(FlashError::Other(format!(
-                        "{cmd}: unexpected answer {}",
-                        res.hex()
-                    )));
-                }
-            }
+        self.send(packet)?;
+        let res = self
+            .wait(timeout)?
+            .ok_or(FlashError::Timeout { cmd, timeout })?;
+        match res[0] {
+            PID_RES => Ok(res),
+            PID_ERR => Err(FlashError::Refused {
+                cmd,
+                code: res.get(1).copied().unwrap_or(0),
+            }),
+            _ => Err(FlashError::Other(format!(
+                "{cmd}: unexpected answer {}",
+                res.hex()
+            ))),
         }
     }
 
@@ -389,6 +402,14 @@ impl Session<'_> {
             }
             self.max_cto = max_cto;
             self.intel = res[2] & 1 == 0;
+            // A CONNECT answered late, after we had already sent the next one,
+            // would otherwise be taken as the answer to the next command and
+            // shift every answer after it by one.
+            for _ in 0..8 {
+                if self.wait(self.opts.timeouts.t6)?.is_none() {
+                    break;
+                }
+            }
             return Ok(());
         }
     }
@@ -532,6 +553,11 @@ mod tests {
         assert_eq!(t.image(), image().segments);
         assert!(t.fd_only, "an FD link sent a classic frame");
         assert!(!t.reset, "--no-start still reset the target");
+        assert!(
+            t.disconnected,
+            "--no-start disconnects, as BootCommander does"
+        );
+        assert!(t.brs_only, "BRS was asked for");
         // 100 bytes at 63 per PROGRAM_MAX, then the rest: far fewer packets.
         assert!(t.program_packets <= 4, "{} packets", t.program_packets);
 
@@ -542,10 +568,10 @@ mod tests {
     }
 
     #[test]
-    fn a_locked_target_is_unlocked_with_the_key_and_busy_is_retried() {
+    fn a_locked_target_is_unlocked_with_the_key_despite_a_late_connect_answer() {
         let mut t = Target::new(8, false);
         t.seed = Some(vec![0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90]);
-        t.busy_once = true;
+        t.double_connect_reply = true;
         let (r, seen) = flash(&mut t, &quick());
         r.unwrap();
         assert!(seen.iter().any(|p| p.phase == Phase::Unlocking));
@@ -558,6 +584,36 @@ mod tests {
         assert!(err.to_string().contains("seed/key"), "{err}");
     }
 
+    /// BootCommander's chunking: 32 KiB per erase, a SET_MTA per 256 bytes,
+    /// and FD frames without BRS when asked.
+    #[test]
+    fn big_segments_are_erased_and_written_in_bootcommander_chunks() {
+        let fw = Firmware {
+            segments: vec![Segment {
+                addr: 0x0800_0000,
+                data: (0..70_000u32).map(|i| (i % 251) as u8).collect(),
+            }],
+        };
+        let mut t = Target::new(64, true);
+        let opts = Options {
+            fd: true,
+            brs: false,
+            ..quick()
+        };
+        run_with(&mut t, &fw, &opts, &mut |_, _| Ok(vec![]), &mut |_| true).unwrap();
+        assert_eq!(t.image(), fw.segments);
+        assert_eq!(
+            t.erased,
+            vec![
+                (0x0800_0000, 32768),
+                (0x0800_8000, 32768),
+                (0x0801_0000, 4464)
+            ]
+        );
+        assert_eq!(t.set_mtas, 3 + 70_000usize.div_ceil(256));
+        assert!(t.fd_only && t.no_brs_only, "FD frames without BRS expected");
+    }
+
     #[test]
     fn errors_timeouts_and_cancelling_stop_the_job() {
         // The target refuses to program outside what it erased.
@@ -565,13 +621,7 @@ mod tests {
         t.skip_erase = true;
         let (r, _) = flash(&mut t, &quick());
         assert!(
-            matches!(
-                r,
-                Err(FlashError::Refused {
-                    cmd: "PROGRAM_MAX",
-                    ..
-                })
-            ),
+            matches!(r, Err(FlashError::Refused { cmd: "PROGRAM", .. })),
             "{r:?}"
         );
 

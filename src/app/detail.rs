@@ -104,6 +104,24 @@ impl App {
             format!("{} frame", row.count)
         };
         rows.push(DetailRow::Pair("received".into(), rate));
+        let t = &row.timing;
+        if t.n > 0 {
+            rows.push(DetailRow::Pair(
+                "cycle time".into(),
+                format!("mean {:.2} ms · jitter ±{:.2} ms", t.mean, t.jitter()),
+            ));
+            rows.push(DetailRow::Pair(
+                "min / max".into(),
+                format!("{:.2} / {:.2} ms", t.min, t.max),
+            ));
+            rows.push(DetailRow::Pair(
+                "last gap".into(),
+                format!("{:.2} ms", t.last),
+            ));
+        }
+        if let Some(ms) = self.db.by_id(row.id).and_then(|m| m.cycle_time_ms) {
+            rows.push(DetailRow::Pair("DBC cycle".into(), format!("{ms} ms")));
+        }
         let ago = Instant::now().duration_since(row.last_seen).as_secs_f64();
         rows.push(DetailRow::Pair(
             "last seen".into(),

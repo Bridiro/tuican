@@ -26,6 +26,8 @@ pub struct FlashSettings {
     pub tx_id: u32,
     pub rx_id: u32,
     pub fd: bool,
+    /// Bit rate switching in FD frames.
+    pub brs: bool,
     pub connect_mode: u8,
     /// t1, t3, t4, t5, t6 and t7, in milliseconds.
     pub timeouts_ms: [u64; 6],
@@ -42,6 +44,7 @@ impl Default for FlashSettings {
             tx_id: crate::canid::key(o.tx_id),
             rx_id: crate::canid::key(o.rx_id),
             fd: o.fd,
+            brs: o.brs,
             connect_mode: o.connect_mode,
             timeouts_ms: [t.t1, t.t3, t.t4, t.t5, t.t6, t.t7].map(|d| d.as_millis() as u64),
             seed_key: None,
@@ -62,6 +65,7 @@ impl FlashSettings {
             tx_id: id(self.tx_id).unwrap_or(d.tx_id),
             rx_id: id(self.rx_id).unwrap_or(d.rx_id),
             fd: self.fd,
+            brs: self.brs,
             connect_mode: self.connect_mode,
             timeouts: crate::flash::Timeouts {
                 t1: ms[0],

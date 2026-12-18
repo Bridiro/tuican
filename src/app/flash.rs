@@ -43,13 +43,13 @@ pub enum Choice {
 }
 
 /// BootCommander's names for them, and what each one bounds.
-pub const TIMEOUTS: [(&str, &str); 6] = [
+pub const TIMEOUTS: [(&str, &str); 5] = [
     ("t1", "command"),
     ("t3", "start programming"),
     ("t4", "erase"),
     ("t5", "program"),
     ("t6", "connect attempt"),
-    ("t7", "busy wait"),
+    // t7 is left out: BootCommander accepts it and never uses it.
 ];
 
 /// Not searched for firmware or key libraries: huge, and never the place.
@@ -134,7 +134,12 @@ impl App {
         if let Some(spec) = &self.spec
             && spec.may_do_fd()
         {
-            self.config.flash.fd = spec.data_bitrate().is_some();
+            let s = &mut self.config.flash;
+            s.fd = spec.data_bitrate().is_some();
+            if let (Some(d), Some(n)) = (spec.data_bitrate(), spec.bitrate()) {
+                // BootCommander's rule: switch only for a faster data phase.
+                s.brs = d > n;
+            }
         }
         let image = self
             .config
@@ -189,7 +194,11 @@ impl App {
             Row::RxId => format!("response id   {}", id(s.rx_id)),
             Row::Fd => format!(
                 "frames        {}",
-                if s.fd { "CAN FD" } else { "classic CAN" }
+                match (s.fd, s.brs) {
+                    (false, _) => "classic CAN",
+                    (true, true) => "CAN FD, bit rate switch",
+                    (true, false) => "CAN FD, no bit rate switch",
+                }
             ),
             Row::ConnectMode => format!("connect mode  {}", s.connect_mode),
             Row::Timeout(i) => format!(
@@ -265,7 +274,14 @@ impl App {
             Row::TxId => self.flash_picker(Pick::TxId),
             Row::RxId => self.flash_picker(Pick::RxId),
             Row::SeedKey => self.flash_picker(Pick::SeedKey),
-            Row::Fd => s.fd = !s.fd,
+            // classic → FD with BRS → FD without BRS → classic
+            Row::Fd => {
+                (s.fd, s.brs) = match (s.fd, s.brs) {
+                    (false, _) => (true, true),
+                    (true, true) => (true, false),
+                    (true, false) => (false, true),
+                }
+            }
             Row::Start => s.start = !s.start,
             Row::ConnectMode | Row::Timeout(_) => {
                 form.editing = row;

@@ -195,10 +195,14 @@ fn flash_cli(args: &cli::Cli, f: &cli::FlashArgs) -> anyhow::Result<()> {
     let id = |raw| canid::make(raw, f.xid).with_context(|| format!("{raw:X} is not a CAN id"));
     let ms = |v: Option<u64>, d: Duration| v.map_or(d, Duration::from_millis);
     let t = flash::Timeouts::default();
+    let data = args.data_bitrate.or(spec.data_bitrate());
+    let nominal = args.bitrate.or(spec.bitrate()).unwrap_or(500_000);
     let options = flash::Options {
         tx_id: id(f.tid)?,
         rx_id: id(f.rid)?,
-        fd: f.fd || args.data_bitrate.is_some() || spec.data_bitrate().is_some(),
+        fd: f.fd || data.is_some(),
+        // BootCommander's rule: switch bit rate only for a faster data phase.
+        brs: !f.no_brs && data.is_none_or(|d| d > nominal),
         connect_mode: f.connect_mode,
         timeouts: flash::Timeouts {
             t1: ms(f.t1, t.t1),
@@ -224,7 +228,11 @@ fn flash_cli(args: &cli::Cli, f: &cli::FlashArgs) -> anyhow::Result<()> {
         fw.segments.len(),
         fw.total(),
         link.describe(),
-        if options.fd { ", CAN FD" } else { "" }
+        match (options.fd, options.brs) {
+            (false, _) => "",
+            (true, true) => ", CAN FD with bit rate switch",
+            (true, false) => ", CAN FD without bit rate switch",
+        }
     ));
     // On a terminal one line per phase counts up; in a pipe each phase is
     // one line, so logs stay readable.
