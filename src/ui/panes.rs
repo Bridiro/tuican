@@ -7,6 +7,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 
 use crate::app::action::Pane;
 use crate::app::editor::{Editor, Row, Slot};
+use crate::app::flash::{self, FlashForm};
 use crate::app::{App, Detail, DetailRow, Link, Picker, PickerKind, Prompt};
 use crate::canid;
 use crate::dbc::mux;
@@ -433,11 +434,11 @@ pub fn hints(f: &mut Frame, area: Rect, app: &App) {
     let mouse = if app.mouse { "mouse:on" } else { "mouse:off" };
     let full = format!(
         " tab pane · / filter · ⏎ edit · s send · p cyclic · x stop · r raw · c clear · \
-         P plot · F3 dbc · F4 iface · F5 cyclic · F6 rules · F8 log · F9 plot · F2 {mouse} · \
+         P plot · F flash · F3 dbc · F4 iface · F5 cyclic · F6 rules · F8 log · F9 plot · F2 {mouse} · \
          ? help · q quit "
     );
     let short = format!(
-        " tab · / · ⏎ · s · p · x · r · c · P · F3 · F4 · F5 · F6 · F8 · F9 · ? · q  [{mouse}] "
+        " tab · / · ⏎ · s · p · x · r · c · P · F · F3 · F4 · F5 · F6 · F8 · F9 · ? · q  [{mouse}] "
     );
     let text = if full.len() <= area.width as usize {
         full
@@ -480,12 +481,13 @@ pub fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
         PickerKind::Dbc(_) => "↑↓ choose · ⏎ load · esc skip",
         PickerKind::Plot(_) => "↑↓ choose · ⏎ or space toggles · esc done",
         PickerKind::Editor(_) => "↑↓ choose · ⏎ pick · esc back",
+        PickerKind::Flash(..) => "↑↓ choose · ⏎ pick, or take what you typed · esc back",
     };
     let width = area.width.saturating_sub(2) as usize;
     let label_width = width / 2;
     let visible = picker.visible();
 
-    let items: Vec<ListItem> = visible
+    let mut items: Vec<ListItem> = visible
         .iter()
         .map(|&r| &picker.rows[r])
         .enumerate()
@@ -504,6 +506,13 @@ pub fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
             ListItem::new(Line::from(Span::styled(fit(&text, width), style)))
         })
         .collect();
+    if items.is_empty() && matches!(picker.kind, PickerKind::Flash(..)) && !picker.query.is_empty()
+    {
+        items.push(ListItem::new(Line::from(Span::styled(
+            fit(&format!(" ⏎ uses {}", picker.query.trim()), width),
+            theme::selected(true),
+        ))));
+    }
 
     let title = if picker.filterable {
         format!(" {}  type to filter: {}▏ ", picker.title, picker.query)
@@ -549,6 +558,7 @@ const KEYS: &[(&str, &str)] = &[
     ("F7", "reload the rules file"),
     ("F8", "start / stop logging every frame to a .log"),
     ("F9", "show / hide the plot"),
+    ("F", "flash a board's OpenBLT bootloader (.srec)"),
     ("q", "quit"),
 ];
 
@@ -745,6 +755,106 @@ pub fn editor(f: &mut Frame, area: Rect, ed: &Editor, focused: bool, file: &str)
             " j k move · ⏎ change · d remove · esc close ",
             theme::dim(),
         ))
+        .padding(ratatui::widgets::Padding::horizontal(1));
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .scroll((scroll as u16, 0)),
+        area,
+    );
+}
+
+/// The flash form as lines, or while a flash runs, its progress. Also returns
+/// the cursor's line, for scrolling.
+fn flash_lines(
+    app: &App,
+    form: &FlashForm,
+    focused: bool,
+    width: usize,
+) -> (Vec<Line<'static>>, usize) {
+    if let Some(run) = &form.running {
+        let (text, ratio) = App::flash_progress_text(run);
+        let failed = matches!(run.result, Some((Err(_), _)));
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled("firmware  ", theme::dim()),
+                Span::raw(run.file.clone()),
+            ]),
+            Line::from(""),
+        ];
+        let style = if failed {
+            theme::error()
+        } else {
+            theme::normal()
+        };
+        lines.extend(
+            wrap(&text, width)
+                .into_iter()
+                .map(|l| Line::from(Span::styled(l, style))),
+        );
+        if let Some(r) = ratio {
+            let pct = format!(" {:>3.0}%", r * 100.0);
+            let cells = width.saturating_sub(pct.len());
+            let filled = ((r.clamp(0.0, 1.0)) * cells as f64).round() as usize;
+            lines.push(Line::from(vec![
+                Span::styled("█".repeat(filled), theme::accent()),
+                Span::styled("░".repeat(cells - filled), theme::dim()),
+                Span::raw(pct),
+            ]));
+        }
+        return (lines, 0);
+    }
+    let selected = form.selected();
+    let mut lines = Vec::new();
+    let mut cursor = 0;
+    for row in FlashForm::rows() {
+        if matches!(
+            row,
+            flash::Row::Timeout(0) | flash::Row::SeedKey | flash::Row::Go
+        ) {
+            lines.push(Line::from(""));
+        }
+        let style = if row == selected {
+            cursor = lines.len();
+            theme::selected(focused)
+        } else if matches!(row, flash::Row::Go | flash::Row::Close) {
+            theme::accent()
+        } else {
+            theme::normal()
+        };
+        lines.push(Line::from(Span::styled(app.flash_row_text(row), style)));
+    }
+    (lines, cursor)
+}
+
+pub fn flash_height(app: &App, width: u16) -> u16 {
+    app.flash.as_ref().map_or(0, |form| {
+        flash_lines(app, form, true, width.saturating_sub(4) as usize)
+            .0
+            .len() as u16
+    })
+}
+
+pub fn flash_form(f: &mut Frame, area: Rect, app: &App, focused: bool) {
+    let Some(form) = &app.flash else { return };
+    let width = area.width.saturating_sub(4) as usize;
+    let (lines, cursor) = flash_lines(app, form, focused, width);
+    let visible = area.height.saturating_sub(2) as usize;
+    let scroll = (cursor + 1).saturating_sub(visible);
+    let (title, hint) = match &form.running {
+        None => (" flash (OpenBLT) ", " j k move · ⏎ change · esc close "),
+        Some(run) => match (&run.result, run.cancelling) {
+            (Some((Ok(()), _)), _) => (" flashed ", " ⏎ or esc back to the form "),
+            (Some((Err(_), _)), _) => (" flash failed ", " ⏎ or esc back to the form "),
+            (None, true) => (" flashing ", " cancelling… "),
+            (None, false) => (" flashing ", " esc cancels "),
+        },
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme::border(focused))
+        .title(Span::styled(title, theme::title(true)))
+        .title_bottom(Span::styled(hint, theme::dim()))
         .padding(ratatui::widgets::Padding::horizontal(1));
     f.render_widget(
         Paragraph::new(lines)

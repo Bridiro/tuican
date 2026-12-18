@@ -41,7 +41,7 @@ pub fn map(key: KeyEvent, mode: &Mode, pending: Pending) -> Action {
             _ => Action::None,
         },
         Mode::Help => Action::Cancel,
-        Mode::Editor => match key.code {
+        Mode::Editor | Mode::Flash => match key.code {
             KeyCode::Up | KeyCode::Char('k') => Action::Move(-1),
             KeyCode::Down | KeyCode::Char('j') => Action::Move(1),
             KeyCode::Home | KeyCode::Char('g') => Action::Home,
@@ -130,6 +130,7 @@ fn normal(key: KeyEvent, pending: Pending) -> Action {
         KeyCode::Char('-') => Action::PlotZoom(1),
         KeyCode::Char('d') => Action::DeleteSelected,
         KeyCode::Char('i') => Action::Inspect,
+        KeyCode::Char('F') => Action::Flash,
         KeyCode::Char('a') => Action::NewRule,
         KeyCode::Char('e') => Action::EditRule,
         KeyCode::Char('?') => Action::ToggleHelp,

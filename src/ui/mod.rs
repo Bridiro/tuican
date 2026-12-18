@@ -145,11 +145,19 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         panes::editor(f, rect, ed, matches!(app.mode, Mode::Editor), &file);
     }
 
+    if app.flash.is_some() {
+        let w = area.width.saturating_sub(8).clamp(40, 90);
+        let h = (panes::flash_height(app, w) + 2).min(area.height.saturating_sub(2));
+        let rect = layout::centred(area, w, h);
+        f.render_widget(Clear, rect);
+        panes::flash_form(f, rect, app, matches!(app.mode, Mode::Flash));
+    }
+
     match &app.mode {
-        Mode::Editor => {}
+        Mode::Editor | Mode::Flash => {}
         Mode::Prompt(p) => panes::prompt(f, frames.status, p),
         Mode::Picker(p) => {
-            let rect = layout::centred(area, 72, p.rows.len() as u16 + 2);
+            let rect = layout::centred(area, 72, p.rows.len().max(1) as u16 + 2);
             f.render_widget(Clear, rect);
             panes::picker(f, rect, p);
         }
@@ -243,5 +251,66 @@ mod tests {
         app.update(Action::NewRule);
         let text = screen(&mut app);
         assert!(text.contains("new rule") && text.contains("+ add a condition"));
+    }
+
+    /// The flash form shows its fields, takes a typed id where the DBC has
+    /// none, and turns into a progress panel that follows the bus.
+    #[test]
+    fn flash_form_and_progress_render() {
+        use crate::bus::command::Command;
+        use crate::bus::event::Event;
+        use crate::flash::{Phase, Progress};
+
+        let dir = std::env::temp_dir().join(format!("tuican-flashui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fw = dir.join("app.srec");
+        std::fs::write(&fw, "S107000001020304EE\n").unwrap();
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut app = App::new(tx, Config::default());
+        app.load_dbc(std::path::Path::new("examples/demo.dbc"));
+        app.config.flash.firmware = Some(fw.clone());
+        app.update(Action::Flash);
+        let text = screen(&mut app);
+        assert!(text.contains("flash (OpenBLT)"), "form missing");
+        assert!(text.contains("app.srec  (1 segment, 0.0 KiB)"), "{text}");
+        assert!(text.contains("request id    0x667"));
+
+        // Request id: nothing in the DBC matches, so the typed id is taken.
+        app.update(Action::Move(1));
+        app.update(Action::PickerAccept);
+        for c in "18DA00F1".chars() {
+            app.update(Action::PromptChar(c));
+        }
+        assert!(screen(&mut app).contains("⏎ uses 18DA00F1"));
+        app.update(Action::PickerAccept);
+        assert!(screen(&mut app).contains("request id    0x18DA00F1"));
+
+        app.link = crate::app::Link::Up;
+        app.update(Action::End);
+        app.update(Action::Move(-1));
+        app.update(Action::PickerAccept);
+        let sent = rx.try_iter().any(|c| {
+            matches!(c, Command::Flash { options, .. } if crate::canid::raw(options.tx_id) == 0x18DA_00F1)
+        });
+        assert!(sent, "flash not started with the chosen id");
+
+        app.on_bus_event(Event::Flash(Progress {
+            phase: Phase::Programming,
+            done: 2,
+            total: 4,
+        }));
+        let text = screen(&mut app);
+        assert!(
+            text.contains("programming") && text.contains("50%"),
+            "{text}"
+        );
+        app.on_bus_event(Event::FlashDone(Ok(())));
+        let text = screen(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            text.contains("flashed") && text.contains("done in"),
+            "{text}"
+        );
     }
 }

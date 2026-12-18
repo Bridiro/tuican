@@ -41,4 +41,8 @@ pub enum Event {
     /// The log file now being written, or `None` once it is closed.
     Logging(Option<std::path::PathBuf>),
     Stats(Stats),
+    /// How a flash job is getting on, a few times a second.
+    Flash(crate::flash::Progress),
+    /// The flash job ended: `Err` carries what went wrong.
+    FlashDone(Result<(), String>),
 }

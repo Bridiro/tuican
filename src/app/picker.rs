@@ -158,6 +158,10 @@ impl App {
                     self.editor_back();
                     return;
                 }
+                if let PickerKind::Flash(..) = picker.kind {
+                    self.mode = Mode::Flash;
+                    return;
+                }
                 self.mode = Mode::Normal;
                 if startup {
                     self.status =
@@ -181,7 +185,16 @@ impl App {
             return;
         };
         // The cursor counts filtered rows; the kinds below index the full list.
-        let Some(index) = picker.visible().get(picker.index).copied() else {
+        let visible = picker.visible();
+        // Flash fields also take what was typed: a hex id, or a path.
+        if visible.is_empty()
+            && !picker.query.trim().is_empty()
+            && let PickerKind::Flash(pick, _) = picker.kind
+        {
+            let typed = picker.query.trim().to_string();
+            return self.flash_picked(pick, Vec::new(), super::flash::Choice::Typed(typed));
+        }
+        let Some(index) = visible.get(picker.index).copied() else {
             return; // nothing matches the filter, so there is nothing to accept
         };
         let startup = picker.startup;
@@ -219,6 +232,9 @@ impl App {
             }
             PickerKind::Plot(message) => self.toggle_plot_signal(&message, index),
             PickerKind::Editor(step) => self.editor_picked(step, index),
+            PickerKind::Flash(pick, paths) => {
+                self.flash_picked(pick, paths, super::flash::Choice::Row(index))
+            }
             PickerKind::Dbc(paths) => {
                 if let Some(path) = paths.into_iter().nth(index) {
                     self.load_dbc(&path);

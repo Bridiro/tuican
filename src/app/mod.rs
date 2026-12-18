@@ -8,6 +8,7 @@ pub mod action;
 mod cursor;
 mod detail;
 pub mod editor;
+pub mod flash;
 mod messages;
 mod picker;
 pub mod plot;
@@ -46,6 +47,8 @@ pub enum PromptKind {
     /// The rule editor's name field, and its values and periods.
     EditorName,
     EditorNumber,
+    /// A number on the flash form: connect mode or a timeout.
+    FlashNumber,
 }
 
 pub struct Prompt {
@@ -74,6 +77,8 @@ pub enum PickerKind {
     Plot(String),
     /// One step of building a rule condition or action.
     Editor(editor::Step),
+    /// A field of the flash form, with the files its rows stand for.
+    Flash(flash::Pick, Vec<PathBuf>),
 }
 
 pub struct Picker {
@@ -113,6 +118,8 @@ pub enum Mode {
     /// The rule editor form; its state is `App::editor`, which outlives the
     /// pickers and prompts opened from it.
     Editor,
+    /// The flash form, then its progress; its state is `App::flash`.
+    Flash,
     Help,
 }
 
@@ -205,6 +212,7 @@ pub struct App {
 
     pub plot: plot::Plot,
     pub editor: Option<editor::Editor>,
+    pub flash: Option<flash::FlashForm>,
     /// A rule `d` was pressed on once; a second `d` deletes it.
     confirm_delete: Option<usize>,
 
@@ -254,6 +262,7 @@ impl App {
             rules_scroll: Scroll::default(),
             plot: plot::Plot::default(),
             editor: None,
+            flash: None,
             confirm_delete: None,
             logging: None,
             mouse: config.mouse,
@@ -329,6 +338,8 @@ impl App {
                 self.logging = path;
             }
             Event::Stats(s) => self.stats = s,
+            Event::Flash(p) => self.on_flash_progress(p),
+            Event::FlashDone(result) => self.on_flash_done(result),
         }
     }
 
@@ -338,6 +349,7 @@ impl App {
             Mode::Picker(_) => return self.update_picker(action),
             Mode::Detail(_) => return self.update_detail(action),
             Mode::Editor => return self.update_editor(action),
+            Mode::Flash => return self.update_flash(action),
             Mode::Help => {
                 if !matches!(action, Action::None) {
                     self.mode = Mode::Normal;
@@ -437,6 +449,7 @@ impl App {
                 self.reset_filtered_cursor();
             }
             Action::Inspect => self.inspect(),
+            Action::Flash => self.open_flash_form(),
             Action::BeginEditSignal => {
                 // The receive table has nothing to edit, so enter shows the row
                 // in full instead, which is what you want there anyway.

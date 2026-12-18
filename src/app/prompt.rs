@@ -71,6 +71,10 @@ impl App {
                 if matches!(kind, PromptKind::EditorName | PromptKind::EditorNumber) {
                     return self.editor_back();
                 }
+                if kind == PromptKind::FlashNumber {
+                    self.mode = Mode::Flash;
+                    return;
+                }
                 // Esc undoes the `/`, rather than also clearing a filter the
                 // user had deliberately set earlier.
                 let before = std::mem::take(&mut self.filter_before);
@@ -134,6 +138,7 @@ impl App {
             PromptKind::Period => self.commit_period(&text),
             PromptKind::RawSend => self.commit_raw_send(&text),
             PromptKind::EditorName | PromptKind::EditorNumber => self.editor_prompted(kind, &text),
+            PromptKind::FlashNumber => self.flash_prompted(&text),
         }
     }
 
