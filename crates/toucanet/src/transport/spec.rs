@@ -44,9 +44,26 @@ pub enum TransportSpec {
     Replay {
         path: std::path::PathBuf,
     },
+    /// An interface of a telecan server. The bus thread runs it through
+    /// [`crate::remote`]; the server's key is not kept here.
+    Remote {
+        /// `host:port`.
+        server: String,
+        /// The server's own id for it.
+        interface: String,
+        /// `None` when the interface sets its own.
+        bitrate: Option<u32>,
+        #[serde(default)]
+        data_bitrate: Option<u32>,
+        #[serde(default)]
+        fd: bool,
+    },
     /// Drops the link once, to exercise reconnect. Test builds only.
     #[cfg(test)]
     Flaky,
+    /// A locked bootloader to flash. Test builds only.
+    #[cfg(test)]
+    Target,
 }
 
 impl TransportSpec {
@@ -54,11 +71,12 @@ impl TransportSpec {
     pub fn needs_bitrate(&self) -> bool {
         match self {
             Self::GsUsb { .. } | Self::Slcan { .. } => true,
+            Self::Remote { bitrate, .. } => bitrate.is_some(),
             #[cfg(target_os = "linux")]
             Self::SocketCan { .. } => false, // set with `ip link`, not by us
             Self::Virtual | Self::Replay { .. } => false,
             #[cfg(test)]
-            Self::Flaky => false,
+            Self::Flaky | Self::Target => false,
         }
     }
 
@@ -68,6 +86,12 @@ impl TransportSpec {
             #[cfg(target_os = "linux")]
             Self::SocketCan { iface } => iface.clone(),
             Self::GsUsb { channel, .. } => format!("can{channel}"),
+            Self::Remote { interface, .. } => match interface.rsplit(':').next() {
+                Some(name) if name.contains("can") && !name.contains(char::is_whitespace) => {
+                    name.into()
+                }
+                _ => "can0".into(),
+            },
             _ => "can0".into(),
         }
     }
@@ -75,6 +99,10 @@ impl TransportSpec {
     pub fn with_bitrate(mut self, rate: u32) -> Self {
         match &mut self {
             Self::GsUsb { bitrate, .. } | Self::Slcan { bitrate, .. } => *bitrate = rate,
+            Self::Remote {
+                bitrate: Some(bitrate),
+                ..
+            } => *bitrate = rate,
             _ => {}
         }
         self
@@ -83,14 +111,17 @@ impl TransportSpec {
     /// Whether the picker should offer a CAN FD data rate. Whether the adapter
     /// really does FD is only known once it is open, and it says so then.
     pub fn may_do_fd(&self) -> bool {
-        matches!(self, Self::GsUsb { .. } | Self::Slcan { .. })
+        matches!(
+            self,
+            Self::GsUsb { .. } | Self::Slcan { .. } | Self::Remote { fd: true, .. }
+        )
     }
 
     pub fn with_data_bitrate(mut self, rate: Option<u32>) -> Self {
         match &mut self {
-            Self::GsUsb { data_bitrate, .. } | Self::Slcan { data_bitrate, .. } => {
-                *data_bitrate = rate
-            }
+            Self::GsUsb { data_bitrate, .. }
+            | Self::Slcan { data_bitrate, .. }
+            | Self::Remote { data_bitrate, .. } => *data_bitrate = rate,
             _ => {}
         }
         self
@@ -98,7 +129,9 @@ impl TransportSpec {
 
     pub fn data_bitrate(&self) -> Option<u32> {
         match self {
-            Self::GsUsb { data_bitrate, .. } | Self::Slcan { data_bitrate, .. } => *data_bitrate,
+            Self::GsUsb { data_bitrate, .. }
+            | Self::Slcan { data_bitrate, .. }
+            | Self::Remote { data_bitrate, .. } => *data_bitrate,
             _ => None,
         }
     }
@@ -106,6 +139,7 @@ impl TransportSpec {
     pub fn bitrate(&self) -> Option<u32> {
         match self {
             Self::GsUsb { bitrate, .. } | Self::Slcan { bitrate, .. } => Some(*bitrate),
+            Self::Remote { bitrate, .. } => *bitrate,
             _ => None,
         }
     }
@@ -130,6 +164,18 @@ impl TransportSpec {
             #[cfg(target_os = "linux")]
             (Self::SocketCan { iface: a }, Self::SocketCan { iface: b }) => a == b,
             (Self::Slcan { port: a, .. }, Self::Slcan { port: b, .. }) => a == b,
+            (
+                Self::Remote {
+                    server: a,
+                    interface: x,
+                    ..
+                },
+                Self::Remote {
+                    server: b,
+                    interface: y,
+                    ..
+                },
+            ) => a == b && x == y,
             (Self::Virtual, Self::Virtual) => true,
             (Self::Replay { path: a }, Self::Replay { path: b }) => a == b,
             #[cfg(test)]
@@ -166,9 +212,20 @@ pub fn open(spec: &TransportSpec) -> Result<Box<dyn Transport>, TransportError> 
             bitrate,
             data_bitrate,
         } => Box::new(super::slcan::Slcan::open(port, *bitrate, *data_bitrate)?),
+        TransportSpec::Remote { .. } => {
+            return Err(TransportError::Other(
+                "a remote interface is opened by the bus thread".into(),
+            ));
+        }
         TransportSpec::Virtual => Box::new(super::virt::Loopback::new()),
         TransportSpec::Replay { path } => Box::new(super::replay::Replay::open(path)?),
         #[cfg(test)]
         TransportSpec::Flaky => Box::new(super::virt::flaky::Flaky::default()),
+        #[cfg(test)]
+        TransportSpec::Target => {
+            let mut target = crate::flash::target::Target::new(8, false);
+            target.seed = Some(vec![5, 6, 7]);
+            Box::new(target)
+        }
     })
 }

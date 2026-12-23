@@ -1,0 +1,27 @@
+[package]
+name = "telecan"
+description = "Puts a machine's CAN adapters on the network for tuican and pelican, encrypted, behaving as if they were local"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["can", "canbus", "remote", "socketcan", "raspberry-pi"]
+categories = ["command-line-utilities", "embedded", "hardware-support"]
+
+[features]
+vendored-libusb = ["toucanet/vendored-libusb"]
+
+[dependencies]
+toucanet.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+crossbeam-channel.workspace = true
+directories.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+embedded-can.workspace = true

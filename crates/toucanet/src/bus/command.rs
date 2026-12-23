@@ -36,5 +36,9 @@ pub enum Command {
         options: Box<crate::flash::Options>,
     },
     CancelFlash,
+    /// The answer to [`Event::Seed`](super::event::Event::Seed).
+    Key(Result<Vec<u8>, String>),
+    /// Report frames as [`Event::Trace`](super::event::Event::Trace) too.
+    Trace(bool),
     Shutdown,
 }

@@ -329,11 +329,21 @@ impl Transport for Client {
             let line = match take_line(&mut self.inbox) {
                 Some(line) => line,
                 None => {
-                    self.stream
-                        .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))
-                        .ok();
+                    // Linux rounds a socket timeout up to its tick, 4 ms on a
+                    // Raspberry Pi, and periodic sends would wait for it. So
+                    // look without waiting and sleep, which is precise.
+                    let short = timeout < Duration::from_millis(5);
+                    if short {
+                        self.stream.set_nonblocking(true).ok();
+                    } else {
+                        self.stream.set_read_timeout(Some(timeout)).ok();
+                    }
                     let mut chunk = [0u8; 4096];
-                    match self.stream.read(&mut chunk) {
+                    let read = self.stream.read(&mut chunk);
+                    if short {
+                        self.stream.set_nonblocking(false).ok();
+                    }
+                    match read {
                         // The owner quit: report it, and the retry takes over.
                         Ok(0) => return Err(TransportError::Disconnected),
                         Ok(n) => {
@@ -343,6 +353,9 @@ impl Transport for Client {
                         Err(e)
                             if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
                         {
+                            if short {
+                                std::thread::sleep(timeout.min(Duration::from_millis(1)));
+                            }
                             return Ok(None);
                         }
                         Err(_) => return Err(TransportError::Disconnected),
@@ -408,6 +421,8 @@ mod tests {
         assert_eq!(client.describe(), "test ch1");
         let got = client.recv(Duration::from_secs(1)).unwrap().unwrap();
         assert_eq!(&*got.data, &[9], "only channel 1 traffic reaches us");
+        // Short waits take another path: nothing there, and the link still up.
+        assert!(client.recv(Duration::from_millis(1)).unwrap().is_none());
 
         let id = canid::make(0x123, false).unwrap();
         client.send(&Frame::new(id, Payload::new(&[1, 2]))).unwrap();

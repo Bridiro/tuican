@@ -6,13 +6,14 @@
 
 ![tuican showing the message list, signal editor and live receive table](assets/screenshot.svg)
 
-tuican has two siblings in this repository, built on the same engine:
+tuican has siblings in this repository, built on the same engine:
 
 | | crate | what it is |
 |---|---|---|
 | <img src="assets/logo.png" width="32" alt=""> | [`tuican`](crates/tuican) | this terminal bench |
 | <img src="assets/pelican.png" width="32" alt=""> | [`pelican`](crates/pelican) | the same bench as a desktop app, with plots and a graph editor for rules |
 | <img src="assets/toucanet.png" width="32" alt=""> | [`toucanet`](crates/toucanet) | the engine both use: adapters, DBC, rules, logging, replay, OpenBLT flashing |
+| | [`telecan`](crates/telecan) | a server that lends a machine's adapters to tuican and pelican over the network, encrypted; made for a Raspberry Pi next to the board |
 
 DBCs, rules files and logs work the same in both apps.
 
@@ -125,7 +126,7 @@ to the terminal size, including stacking the panes when the window is narrow.
 | `a` / `e` | write a new rule / edit the selected one |
 | `F2` | mouse capture on/off (off restores terminal text selection) |
 | `F3` | load a different DBC, without dropping the link |
-| `F4` | connect to a different interface |
+| `F4` | connect to a different interface, or one on a telecan server (`d` there forgets a server) |
 | `F5` | cyclic panel: everything going out, with periods and counts |
 | `F6` | rules panel |
 | `F7` | reload the rules file |
@@ -293,6 +294,25 @@ One is live at a time, and `F4` switches without restarting.
 
 On Linux, `tuican --print-udev-rule` prints the rule that fixes the usual
 permission error on USB adapters.
+
+### On another machine
+
+Run [telecan](crates/telecan) on the machine that has the adapter and choose
+`add a server…` in the interface picker, pasting the address telecan prints. The
+server is then listed with your own interfaces, and choosing it lists what it
+has. Everything works as with a local adapter, and periodic sends and flashing
+are timed over there, so the network does not disturb them. Rules run here, so
+they react a network round trip later. From the command line:
+
+```
+tuican --server telecan://KEY@pi.example.org       # the first time
+tuican --server pi.example.org --channel can0
+tuican flash app.srec --server pi.example.org --channel can0
+```
+
+`--channel` is the interface's name, such as `can0` or `virtual`. The keys are
+kept in `toucanet/servers.toml` under your platform's config directory, which
+pelican reads too.
 
 ### Several channels, several instances
 

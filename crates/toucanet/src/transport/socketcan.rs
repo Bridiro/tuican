@@ -33,9 +33,6 @@ impl SocketCan {
             }
             _ => TransportError::Other(e.to_string()),
         })?;
-        socket
-            .set_read_timeout(Duration::from_millis(5))
-            .map_err(|e| TransportError::Other(e.to_string()))?;
         Ok(Self {
             socket,
             iface: iface.to_string(),
@@ -65,9 +62,6 @@ impl Transport for SocketCan {
     }
 
     fn recv(&mut self, timeout: Duration) -> Result<Option<Frame>, TransportError> {
-        self.socket
-            .set_read_timeout(timeout.max(Duration::from_millis(1)))
-            .ok();
         let plain = |id, data: &[u8]| Frame {
             id,
             data: Payload::new(data),
@@ -75,7 +69,9 @@ impl Transport for SocketCan {
             fd: false,
             brs: false,
         };
-        match self.socket.read_frame() {
+        // Not a socket timeout: the kernel rounds those up to its tick, 4 ms on
+        // a Raspberry Pi, and periodic sends would wait for it.
+        match self.socket.read_frame_timeout(timeout) {
             Ok(CanAnyFrame::Normal(f)) => Ok(Some(plain(f.id(), f.data()))),
             // Remote frames carry no payload; error frames are bus state, not traffic.
             Ok(CanAnyFrame::Remote(f)) => Ok(Some(plain(f.id(), &[]))),
@@ -91,7 +87,9 @@ impl Transport for SocketCan {
                 e.into_error()
             ))),
             Err(e) => match e.kind() {
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => Ok(None),
+                std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::Interrupted => Ok(None),
                 std::io::ErrorKind::NetworkDown => Err(TransportError::Disconnected),
                 _ => Err(TransportError::Other(e.to_string())),
             },

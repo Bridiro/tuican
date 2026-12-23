@@ -77,7 +77,7 @@ impl Workspace {
         let plot = cx.new(|cx| PlotView::new(bench.clone(), window, cx));
         let rules = cx.new(|cx| RulesView::new(bench.clone(), window, cx));
         let flash = cx.new(|cx| FlashView::new(bench.clone(), window, cx));
-        let connect = cx.new(|cx| ConnectView::new(bench.clone(), cx));
+        let connect = cx.new(|cx| ConnectView::new(bench.clone(), window, cx));
         let subs = vec![
             cx.observe_in(&bench, window, |this, bench, window, cx| {
                 let error = bench.read(cx).session.last_error.clone();

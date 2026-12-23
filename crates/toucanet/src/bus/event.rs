@@ -20,6 +20,14 @@ pub struct Stats {
 #[derive(Clone, Debug)]
 pub enum Event {
     Rx(Frame, Instant),
+    /// A frame `Rx` leaves out: one we sent, or any during a flash. Only while
+    /// [`Command::Trace`](super::command::Command::Trace) is on, so whoever
+    /// relays these events can still keep a complete log.
+    Trace {
+        frame: Frame,
+        at: Instant,
+        tx: bool,
+    },
     Connected {
         spec: TransportSpec,
         who: String,
@@ -43,6 +51,12 @@ pub enum Event {
     Stats(Stats),
     /// How a flash job is getting on, a few times a second.
     Flash(crate::flash::Progress),
+    /// A flash with [`SeedKey::Ask`](crate::flash::SeedKey::Ask) needs the key
+    /// for this seed; it waits for `Command::Key`.
+    Seed {
+        resource: u8,
+        seed: Vec<u8>,
+    },
     /// The flash job ended: `Err` carries what went wrong.
     FlashDone(Result<(), String>),
 }

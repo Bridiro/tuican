@@ -74,7 +74,7 @@ pelican runs on macOS and Linux.
 | key | does |
 |---|---|
 | ⌘K | search or run a command |
-| ⇧⌘K | connection: adapter and bit rate, or a log to replay |
+| ⇧⌘K | connection: adapter and bit rate, an adapter on a telecan server, or a log to replay |
 | ⌘1 … ⌘4 | traffic, plot, rules, flash |
 | ⌘O / ⇧⌘O | open a DBC / a rules file |
 | ⌘L | start or stop recording |

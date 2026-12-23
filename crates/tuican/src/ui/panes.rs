@@ -464,9 +464,13 @@ pub fn hints(f: &mut Frame, area: Rect, app: &App) {
 pub fn prompt(f: &mut Frame, area: Rect, prompt: &Prompt) {
     // The prompt replaces the status line, so wipe what was there first.
     f.render_widget(Clear, area);
+    let label = format!(" {} ", prompt.label);
+    // A long entry, such as a server address, keeps its end in view.
+    let room = (area.width as usize).saturating_sub(label.chars().count() + 1);
+    let hidden = prompt.buffer.chars().count().saturating_sub(room);
     let mut spans = vec![
-        Span::styled(format!(" {} ", prompt.label), theme::accent()),
-        Span::raw(prompt.buffer.clone()),
+        Span::styled(label, theme::accent()),
+        Span::raw(prompt.buffer.chars().skip(hidden).collect::<String>()),
         Span::styled("▏", theme::accent()),
     ];
     // The default sits after the cursor, greyed: visible, but plainly not text
@@ -484,7 +488,7 @@ pub fn prompt(f: &mut Frame, area: Rect, prompt: &Prompt) {
 
 pub fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
     let hint = match picker.kind {
-        PickerKind::Interface(_) => "↑↓ choose · ⏎ connect · esc skip",
+        PickerKind::Interface(_) => "↑↓ choose · ⏎ connect · d forget server · esc skip",
         PickerKind::Bitrate(_) => "↑↓ choose · ⏎ next · esc back",
         PickerKind::DataBitrate(_) => "↑↓ choose · ⏎ connect · esc back",
         PickerKind::Dbc(_) => "↑↓ choose · ⏎ load · esc skip",
@@ -562,7 +566,7 @@ const KEYS: &[(&str, &str)] = &[
     ("+ / -", "plot: shorter / longer time window"),
     ("a / e", "new rule / edit the selected rule"),
     ("F2", "mouse on/off (off restores text selection)"),
-    ("F3 / F4", "change DBC / change interface"),
+    ("F3 / F4", "change DBC / change interface or server"),
     ("F5 / F6", "cyclic panel / rules panel"),
     ("F7", "reload the rules file"),
     ("F8", "start / stop logging every frame to a .log"),

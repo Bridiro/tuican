@@ -29,6 +29,8 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use app::App;
+use bus::command::Command;
+use bus::event::Event;
 use config::Config;
 use transport::TransportSpec;
 
@@ -103,7 +105,23 @@ fn plan_startup(app: &mut App, args: &cli::Cli) -> Startup {
     }
 
     // 3. An interface, if the arguments fully describe one.
-    let spec = spec_from_args(args).or_else(|| {
+    let from_args = match remote_from_args(args) {
+        Ok(Some(Remote::Interface(spec))) => Some(spec),
+        // It is asked on a thread, and its list shows when the answer is in.
+        Ok(Some(Remote::Server(server))) => {
+            app.ask_server(server, true);
+            return Startup {
+                need_dbc: app.session.db.is_empty(),
+                need_interface: false,
+            };
+        }
+        Ok(None) => spec_from_args(args),
+        Err(e) => {
+            app.session.status = e.to_string();
+            None
+        }
+    };
+    let spec = from_args.or_else(|| {
         args.last
             .then(|| app.config.interface.clone())
             .flatten()
@@ -121,6 +139,57 @@ fn plan_startup(app: &mut App, args: &cli::Cli) -> Startup {
         need_dbc: app.session.db.is_empty(),
         need_interface,
     }
+}
+
+/// What `--server` came to.
+enum Remote {
+    Interface(TransportSpec),
+    /// No `--channel`: the user picks from what this server has.
+    Server(String),
+}
+
+fn remote_from_args(args: &cli::Cli) -> anyhow::Result<Option<Remote>> {
+    use anyhow::{Error, bail};
+    use toucanet::remote::{self, Address, servers};
+
+    let Some(text) = &args.server else {
+        return Ok(None);
+    };
+    let server = if text.contains('@') {
+        let address: Address = text.parse().map_err(Error::msg)?;
+        servers::add(&address).map_err(Error::msg)?;
+        address.server
+    } else {
+        remote::with_port(text).map_err(Error::msg)?
+    };
+    let Some(want) = &args.channel else {
+        return Ok(Some(Remote::Server(server)));
+    };
+    let found = remote::scan(&server).map_err(Error::msg)?;
+    let ids: Vec<&str> = found
+        .iter()
+        .filter_map(|c| match &c.spec {
+            TransportSpec::Remote { interface, .. } => Some(interface.as_str()),
+            _ => None,
+        })
+        .collect();
+    // The whole id, or its last part when only one ends that way.
+    let mut hits = (0..ids.len()).filter(|&i| ids[i] == want);
+    let hit = hits.next().or_else(|| {
+        let mut short = (0..ids.len()).filter(|&i| ids[i].rsplit(':').next() == Some(want));
+        short.next().filter(|_| short.next().is_none())
+    });
+    let Some(hit) = hit else {
+        bail!(
+            "{text} has no single interface {want:?}; it has {}",
+            ids.join(", ")
+        );
+    };
+    let spec = found[hit].spec.clone();
+    Ok(Some(Remote::Interface(
+        spec.with_bitrate(args.bitrate.unwrap_or(500_000))
+            .with_data_bitrate(args.data_bitrate),
+    )))
 }
 
 fn spec_from_args(args: &cli::Cli) -> Option<TransportSpec> {
@@ -158,7 +227,8 @@ fn spec_from_args(args: &cli::Cli) -> Option<TransportSpec> {
     }
 }
 
-/// `tuican flash`: the flash job straight on an adapter, progress on stderr.
+/// `tuican flash`: the flash job on a bus thread, local or a server's, with
+/// progress on stderr.
 fn flash_cli(args: &cli::Cli, f: &cli::FlashArgs) -> anyhow::Result<()> {
     use std::io::IsTerminal;
 
@@ -166,12 +236,20 @@ fn flash_cli(args: &cli::Cli, f: &cli::FlashArgs) -> anyhow::Result<()> {
 
     let fw = flash::Firmware::load(&f.firmware)?;
     let config = Config::load();
-    let spec = spec_from_args(args)
+    let remote = match remote_from_args(args)? {
+        Some(Remote::Interface(spec)) => Some(spec),
+        Some(Remote::Server(_)) => anyhow::bail!("which interface of the server? Pass --channel"),
+        None => None,
+    };
+    let spec = remote
+        .or_else(|| spec_from_args(args))
         .or_else(|| {
             let last = args.last.then(|| config.interface.clone()).flatten()?;
             Some(last.with_bitrate(args.bitrate.unwrap_or(config.bitrate)))
         })
-        .context("which adapter? Pass --interface (and --channel, --bitrate), or --last")?;
+        .context(
+            "which adapter? Pass --interface or --server (and --channel, --bitrate), or --last",
+        )?;
     let id = |raw| canid::make(raw, f.xid).with_context(|| format!("{raw:X} is not a CAN id"));
     let ms = |v: Option<u64>, d: Duration| v.map_or(d, Duration::from_millis);
     let t = flash::Timeouts::default();
@@ -192,10 +270,20 @@ fn flash_cli(args: &cli::Cli, f: &cli::FlashArgs) -> anyhow::Result<()> {
             t6: ms(f.t6, t.t6),
             t7: ms(f.t7, t.t7),
         },
-        seed_key: f.seed_key.clone(),
+        seed_key: f.seed_key.clone().map(flash::SeedKey::Library),
         start: !f.no_start,
     };
-    let mut link = transport::spec::open(&spec)?;
+    let (commands, bus_commands) = crossbeam_channel::unbounded();
+    let (bus_events, events) = crossbeam_channel::unbounded();
+    let bus = bus::spawn(bus_commands, bus_events);
+    commands.send(Command::Connect(spec))?;
+    let who = loop {
+        match events.recv()? {
+            Event::Connected { who, .. } => break who,
+            Event::ConnectFailed(e) => anyhow::bail!(e),
+            _ => {}
+        }
+    };
 
     let say = |text: String| {
         if !f.quiet {
@@ -207,7 +295,7 @@ fn flash_cli(args: &cli::Cli, f: &cli::FlashArgs) -> anyhow::Result<()> {
         f.firmware.display(),
         fw.segments.len(),
         fw.total(),
-        link.describe(),
+        who,
         match (options.fd, options.brs) {
             (false, _) => "",
             (true, true) => ", CAN FD with bit rate switch",
@@ -220,7 +308,17 @@ fn flash_cli(args: &cli::Cli, f: &cli::FlashArgs) -> anyhow::Result<()> {
     let mut phase = None;
     let mut shown = u64::MAX;
     let started = Instant::now();
-    let result = flash::run(link.as_mut(), &fw, &options, &mut |p| {
+    let firmware = f.firmware.display().to_string();
+    commands.send(Command::Flash {
+        firmware: fw,
+        options: Box::new(options),
+    })?;
+    let result = loop {
+        let p = match events.recv()? {
+            Event::Flash(p) => p,
+            Event::FlashDone(result) => break result,
+            _ => continue,
+        };
         if phase != Some(p.phase) {
             if live && phase.is_some() {
                 eprintln!();
@@ -243,12 +341,16 @@ fn flash_cli(args: &cli::Cli, f: &cli::FlashArgs) -> anyhow::Result<()> {
             shown = 0;
             eprint!("{}", p.phase.label());
         }
-        true
-    });
+    };
+    // Takes the adapter off the bus cleanly before we exit.
+    commands.send(Command::Shutdown)?;
+    let _ = bus.join();
     if live && phase.is_some() {
         eprintln!();
     }
-    result.with_context(|| format!("flashing {}", f.firmware.display()))?;
+    result
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("flashing {firmware}"))?;
     say(format!("done in {:.1} s", started.elapsed().as_secs_f64()));
     Ok(())
 }
@@ -256,7 +358,7 @@ fn flash_cli(args: &cli::Cli, f: &cli::FlashArgs) -> anyhow::Result<()> {
 fn run(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
-    events: &crossbeam_channel::Receiver<bus::event::Event>,
+    events: &crossbeam_channel::Receiver<Event>,
     startup: Startup,
 ) -> anyhow::Result<()> {
     // The DBC comes first: choosing an interface is more meaningful once the
@@ -278,6 +380,7 @@ fn run(
         // does not fire on a half-updated picture.
         app.run_rules();
         app.refresh_detail();
+        app.poll_remote();
 
         while poll(Duration::ZERO)? {
             match read()? {

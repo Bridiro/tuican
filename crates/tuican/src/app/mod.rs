@@ -14,6 +14,7 @@ mod picker;
 pub mod plot;
 mod prompt;
 mod reactions;
+pub mod remote;
 pub use toucanet::rx_table;
 mod send;
 
@@ -39,6 +40,8 @@ pub enum PromptKind {
     SignalValue,
     Period,
     RawSend,
+    /// The address of a telecan server.
+    Server,
     /// The rule editor's name field, and its values and periods.
     EditorName,
     EditorNumber,
@@ -62,7 +65,7 @@ pub struct PickerRow {
 }
 
 pub enum PickerKind {
-    Interface(Vec<TransportSpec>),
+    Interface(Vec<remote::Source>),
     /// A chosen adapter waiting on a bitrate before we open it.
     Bitrate(TransportSpec),
     /// Then on a CAN FD data bitrate, or classic CAN.
@@ -178,6 +181,7 @@ pub struct App {
 
     pub editor: Option<editor::Editor>,
     pub flash: Option<flash::FlashForm>,
+    asking: Option<remote::Asking>,
     /// A rule `d` was pressed on once; a second `d` deletes it.
     confirm_delete: Option<usize>,
 
@@ -213,6 +217,7 @@ impl App {
             rules_scroll: Scroll::default(),
             editor: None,
             flash: None,
+            asking: None,
             confirm_delete: None,
             mouse: config.mouse,
             config,

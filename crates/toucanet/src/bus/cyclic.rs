@@ -55,14 +55,18 @@ impl Cyclic {
         self.entries.values().map(|e| e.next).min()
     }
 
-    /// Everything due at `now`, rescheduled from `now` rather than from its
-    /// previous deadline: after a stall we want the next frame one period away,
-    /// not a burst catching up on missed ones.
+    /// Everything due at `now`. The next deadline counts from the previous one,
+    /// so waking a little late does not add up to a lower rate. After a stall
+    /// of a whole period it counts from `now`: no burst catching up on what was
+    /// missed.
     pub fn take_due(&mut self, now: Instant) -> Vec<(Id, Payload)> {
         let mut due = Vec::new();
         for entry in self.entries.values_mut() {
             if entry.next <= now {
-                entry.next = now + entry.period;
+                entry.next += entry.period;
+                if entry.next <= now {
+                    entry.next = now + entry.period;
+                }
                 entry.count += 1;
                 due.push((entry.id, entry.data));
             }
@@ -75,5 +79,30 @@ impl Cyclic {
             .iter()
             .map(|(k, e)| (k.clone(), e.count))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_wakeups_do_not_add_up_and_a_stall_does_not_burst() {
+        let ms = Duration::from_millis;
+        let mut table = Cyclic::default();
+        let id = crate::canid::make(1, false).unwrap();
+        table.set("M".into(), id, Payload::new(&[1]), ms(10));
+        let start = table.next_due().unwrap();
+
+        // Always 3 ms late, still every 10 ms.
+        for n in 0..5 {
+            assert_eq!(table.take_due(start + ms(10 * n + 3)).len(), 1);
+            assert_eq!(table.next_due(), Some(start + ms(10 * (n + 1))));
+        }
+
+        // Five periods missed: one frame, and the next a full period later.
+        let late = start + ms(100);
+        assert_eq!(table.take_due(late).len(), 1);
+        assert_eq!(table.next_due(), Some(late + ms(10)));
     }
 }

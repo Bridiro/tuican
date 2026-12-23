@@ -7,20 +7,21 @@
 pub mod command;
 pub mod cyclic;
 pub mod event;
+pub(crate) mod log;
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::cell::RefCell;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 
 use crate::flash::{self, FlashError};
-use crate::transport::{self, Frame, Transport, TransportError, TransportSpec, candump};
+use crate::remote::client::{self, Exit};
+use crate::transport::{self, Frame, Transport, TransportError, TransportSpec};
 use command::Command;
 use cyclic::Cyclic;
 use event::{Event, Stats};
+use log::Log;
 
 /// How long a single pass may spend draining the receive queue.
 ///
@@ -31,12 +32,14 @@ const DRAIN_SLICE: Duration = Duration::from_millis(10);
 /// so it bounds the latency of their sends.
 const IDLE_SLICE: Duration = Duration::from_millis(5);
 const STATS_EVERY: Duration = Duration::from_millis(200);
+/// How long a flash waits for the front end to work out a key, network included.
+const KEY_TIME: Duration = Duration::from_secs(10);
 
 /// How soon to try again after the link drops, and the ceiling the backoff
 /// climbs to. The first retry is quick because the common cause is a board
 /// being reset, which re-enumerates within a second or so.
-const FIRST_RETRY: Duration = Duration::from_millis(250);
-const MAX_RETRY: Duration = Duration::from_secs(2);
+pub(crate) const FIRST_RETRY: Duration = Duration::from_millis(250);
+pub(crate) const MAX_RETRY: Duration = Duration::from_secs(2);
 
 pub struct Bus {
     transport: Option<Box<dyn Transport>>,
@@ -52,8 +55,8 @@ pub struct Bus {
     stats: Stats,
     stats_sent: Instant,
     running: bool,
-    /// Written here rather than by the UI so a busy screen never drops a frame.
-    log: Option<(BufWriter<File>, PathBuf)>,
+    log: Log,
+    trace: bool,
 }
 
 pub fn spawn(commands: Receiver<Command>, events: Sender<Event>) -> JoinHandle<()> {
@@ -68,11 +71,12 @@ pub fn spawn(commands: Receiver<Command>, events: Sender<Event>) -> JoinHandle<(
                 retry_count: 0,
                 cyclic: Cyclic::default(),
                 commands,
+                log: Log::new(events.clone()),
                 events,
                 stats: Stats::default(),
                 stats_sent: Instant::now(),
                 running: true,
-                log: None,
+                trace: false,
             }
             .run()
         })
@@ -86,15 +90,29 @@ impl Bus {
             // frame, or the next reconnect attempt.
             let now = Instant::now();
             let mut budget = IDLE_SLICE;
+            let mut sending = false;
             if self.transport.is_some() {
                 if let Some(due) = self.cyclic.next_due() {
                     budget = budget.min(due.saturating_duration_since(now));
+                    sending = true;
                 }
             } else if let Some(at) = self.retry_at {
                 budget = budget.min(at.saturating_duration_since(now));
             }
 
-            match self.commands.recv_timeout(budget) {
+            // `recv_timeout` yields the thread before it waits, and macOS then
+            // takes 20 ms to come back now and then. So while sending, sleep and
+            // look; in short steps, as a command cannot end a sleep.
+            let cmd = if sending {
+                std::thread::sleep(budget.min(Duration::from_millis(1)));
+                self.commands.try_recv().map_err(|e| match e {
+                    TryRecvError::Empty => RecvTimeoutError::Timeout,
+                    TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+                })
+            } else {
+                self.commands.recv_timeout(budget)
+            };
+            match cmd {
                 Ok(cmd) => {
                     self.handle(cmd);
                     continue;
@@ -135,11 +153,12 @@ impl Bus {
             } => self.cyclic.set(key, id, data, period),
             Command::ClearCyclic(key) => self.cyclic.remove(&key),
             Command::ClearAllCyclic => self.cyclic.clear(),
-            Command::StartLog(path) => self.start_log(path),
-            Command::StopLog => self.stop_log(),
+            Command::StartLog(path) => self.log.start(path),
+            Command::StopLog => self.log.stop(),
+            Command::Trace(on) => self.trace = on,
             Command::Flash { firmware, options } => self.flash(&firmware, &options),
             // Only meaningful while a flash runs; see `flash`.
-            Command::CancelFlash => {}
+            Command::CancelFlash | Command::Key(_) => {}
             Command::Shutdown => self.running = false,
         }
     }
@@ -153,6 +172,29 @@ impl Bus {
         self.retry_at = None;
         self.retry_backoff = FIRST_RETRY;
         self.retry_count = 0;
+        self.spec = None;
+
+        // A remote interface has its own loop, here on the bus thread; it
+        // comes back when the user leaves it.
+        let mut spec = spec;
+        while let TransportSpec::Remote { .. } = spec {
+            let exit = client::run(
+                spec,
+                &self.commands,
+                &self.events,
+                &mut self.log,
+                &mut self.stats,
+            );
+            match exit {
+                Exit::Connect(next) => spec = next,
+                Exit::Idle => return,
+                Exit::Quit => {
+                    self.running = false;
+                    return;
+                }
+            }
+            self.stats = Stats::default();
+        }
         self.spec = Some(spec.clone());
 
         match transport::spec::open(&spec) {
@@ -239,7 +281,7 @@ impl Bus {
         match t.send(&frame) {
             Ok(()) => {
                 self.stats.tx += 1;
-                self.log(&frame, true);
+                self.log(&frame, true, false);
             }
             Err(e) => {
                 self.stats.tx_errors += 1;
@@ -256,16 +298,21 @@ impl Bus {
     }
 
     fn drain(&mut self) {
-        let deadline = Instant::now() + DRAIN_SLICE;
-        while Instant::now() < deadline {
+        let mut deadline = Instant::now() + DRAIN_SLICE;
+        if let Some(due) = self.cyclic.next_due() {
+            deadline = deadline.min(due);
+        }
+        // Read at least once, or short periods would leave no time for it.
+        loop {
             let Some(t) = self.transport.as_mut() else {
                 return;
             };
-            match t.recv(Duration::from_millis(2)) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match t.recv(left.min(Duration::from_millis(2))) {
                 Ok(Some(frame)) if frame.echo => self.stats.tx_echo += 1,
                 Ok(Some(frame)) => {
                     self.stats.rx += 1;
-                    self.log(&frame, false);
+                    self.log(&frame, false, true);
                     self.emit(Event::Rx(frame, Instant::now()));
                 }
                 Ok(None) => return,
@@ -277,6 +324,9 @@ impl Bus {
                     self.emit(Event::BusError(e.to_string()));
                     return;
                 }
+            }
+            if Instant::now() >= deadline {
+                return;
             }
         }
     }
@@ -290,7 +340,7 @@ impl Bus {
         };
         let (commands, events) = (self.commands.clone(), self.events.clone());
         // Commands that arrive meanwhile run afterwards, in order.
-        let mut deferred = Vec::new();
+        let deferred = RefCell::new(Vec::new());
         let mut shown: Option<(flash::Phase, Instant)> = None;
         let mut progress = |p: flash::Progress| {
             let now = Instant::now();
@@ -304,12 +354,31 @@ impl Bus {
                     Command::CancelFlash => go = false,
                     Command::Shutdown => {
                         go = false;
-                        deferred.push(cmd);
+                        deferred.borrow_mut().push(cmd);
                     }
-                    other => deferred.push(other),
+                    other => deferred.borrow_mut().push(other),
                 }
             }
             go
+        };
+        let mut ask = |resource: u8, seed: &[u8]| {
+            let _ = events.send(Event::Seed {
+                resource,
+                seed: seed.to_vec(),
+            });
+            let deadline = Instant::now() + KEY_TIME;
+            loop {
+                match commands.recv_deadline(deadline) {
+                    Ok(Command::Key(key)) => return key.map_err(FlashError::Other),
+                    Ok(Command::CancelFlash) => return Err(FlashError::Cancelled),
+                    Ok(cmd @ Command::Shutdown) => {
+                        deferred.borrow_mut().push(cmd);
+                        return Err(FlashError::Cancelled);
+                    }
+                    Ok(other) => deferred.borrow_mut().push(other),
+                    Err(_) => return Err(FlashError::Other("no key came for the seed".into())),
+                }
+            }
         };
         let result = flash::run(
             &mut Wire {
@@ -318,6 +387,7 @@ impl Bus {
             },
             fw,
             opts,
+            &mut ask,
             &mut progress,
         );
         self.transport = Some(t);
@@ -331,7 +401,7 @@ impl Bus {
             self.lost_link();
         }
         self.report_now();
-        for cmd in deferred {
+        for cmd in deferred.into_inner() {
             self.handle(cmd);
         }
     }
@@ -342,56 +412,29 @@ impl Bus {
         }
     }
 
-    fn start_log(&mut self, path: PathBuf) {
-        self.stop_log();
-        match File::create(&path) {
-            Ok(file) => {
-                self.stats.logged = 0;
-                self.log = Some((BufWriter::new(file), path.clone()));
-                self.emit(Event::Logging(Some(path)));
-            }
-            Err(e) => self.emit(Event::BusError(format!(
-                "cannot log to {}: {e}",
-                path.display()
-            ))),
+    /// Every frame that crosses the wire goes through here. `shown` says it is
+    /// also reported as [`Event::Rx`]; a trace carries the ones that are not.
+    fn log(&mut self, frame: &Frame, tx: bool, shown: bool) {
+        if self.trace && !shown {
+            self.emit(Event::Trace {
+                frame: *frame,
+                at: Instant::now(),
+                tx,
+            });
         }
-    }
-
-    fn stop_log(&mut self) {
-        if let Some((mut out, path)) = self.log.take() {
-            if let Err(e) = out.flush() {
-                self.emit(Event::BusError(format!("log {}: {e}", path.display())));
-            }
-            self.emit(Event::Logging(None));
+        if self.log.active() {
+            let iface = self
+                .spec
+                .as_ref()
+                .map_or("can0".into(), TransportSpec::log_name);
+            self.log.write(SystemTime::now(), &iface, frame, tx);
         }
-    }
-
-    fn log(&mut self, frame: &Frame, tx: bool) {
-        let Some((out, path)) = self.log.as_mut() else {
-            return;
-        };
-        let iface = self
-            .spec
-            .as_ref()
-            .map_or("can0".into(), TransportSpec::log_name);
-        let line = candump::log_line(SystemTime::now(), &iface, frame, tx);
-        if let Err(e) = writeln!(out, "{line}") {
-            // A full disk must not go unnoticed for the rest of the session.
-            let msg = format!("log {} stopped: {e}", path.display());
-            self.log = None;
-            self.emit(Event::BusError(msg));
-            self.emit(Event::Logging(None));
-            return;
-        }
-        self.stats.logged += 1;
     }
 
     fn report_now(&mut self) {
         self.stats_sent = Instant::now();
-        // Bounds what a crash or power cut can lose to one stats period.
-        if let Some((out, _)) = self.log.as_mut() {
-            let _ = out.flush();
-        }
+        self.log.flush();
+        self.stats.logged = self.log.frames;
         self.stats.cyclic = self.cyclic.counts();
         let stats = self.stats.clone();
         self.emit(Event::Stats(stats));
@@ -414,7 +457,7 @@ impl Transport for Wire<'_> {
     fn send(&mut self, frame: &Frame) -> Result<(), TransportError> {
         self.inner.send(frame)?;
         self.bus.stats.tx += 1;
-        self.bus.log(frame, true);
+        self.bus.log(frame, true, false);
         Ok(())
     }
 
@@ -424,7 +467,7 @@ impl Transport for Wire<'_> {
             Some(f) if f.echo => self.bus.stats.tx_echo += 1,
             Some(f) => {
                 self.bus.stats.rx += 1;
-                self.bus.log(f, false);
+                self.bus.log(f, false, false);
             }
             None => {}
         }
@@ -442,8 +485,9 @@ mod tests {
     use crate::canid;
     use crate::transport::Payload;
 
-    /// The scheduler must keep firing, not just fire once. Regression test for a
-    /// periodic send that stopped after its first frame.
+    /// The scheduler must keep firing, and on time. Regression test for a
+    /// periodic send that stopped after its first frame, and for one that ran at
+    /// less than half its rate.
     #[test]
     fn cyclic_keeps_firing_at_the_requested_rate() {
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
@@ -458,7 +502,7 @@ mod tests {
                 key: "M".into(),
                 id: canid::make(0x123, false).unwrap(),
                 data: Payload::new(&[1, 2, 3]),
-                period: Duration::from_millis(20),
+                period: Duration::from_millis(1),
             })
             .unwrap();
 
@@ -474,9 +518,9 @@ mod tests {
             })
             .max()
             .unwrap_or(0);
-        // 500 ms at 20 ms is 25; allow generous slack for a loaded CI machine,
-        // but "1" must fail.
-        assert!(tx >= 10, "only {tx} frames in 500 ms at a 20 ms period");
+        // 500 ms at 1 ms is 500. Slack for a loaded CI machine, but waiting for
+        // received frames past the next deadline gave 200, which must fail.
+        assert!(tx >= 250, "only {tx} frames in 500 ms at a 1 ms period");
     }
 
     #[test]
@@ -604,6 +648,53 @@ mod tests {
             .position(|e| matches!(e, Event::Rx(f, _) if canid::raw(f.id) == 0x123))
             .expect("the send made while flashing still happened");
         assert!(echoed > done, "it went out during the flash");
+    }
+
+    /// A server has no key library: the seed goes out, the client's key comes
+    /// back, and a trace covers the frames a flash does not otherwise report.
+    #[test]
+    fn a_locked_target_is_flashed_with_a_key_from_outside() {
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let (evt_tx, evt_rx) = crossbeam_channel::unbounded();
+        let handle = spawn(cmd_rx, evt_tx);
+        cmd_tx
+            .send(Command::Connect(TransportSpec::Target))
+            .unwrap();
+        cmd_tx.send(Command::Trace(true)).unwrap();
+        let mut options = flash::Options {
+            seed_key: Some(flash::SeedKey::Ask),
+            ..Default::default()
+        };
+        options.timeouts.t6 = Duration::from_millis(2);
+        options.timeouts.t5 = Duration::from_millis(20);
+        cmd_tx
+            .send(Command::Flash {
+                firmware: flash::Firmware {
+                    segments: vec![flash::srec::Segment {
+                        addr: 0,
+                        data: vec![1, 2, 3],
+                    }],
+                },
+                options: Box::new(options),
+            })
+            .unwrap();
+        let (mut sent, mut received) = (0, 0);
+        let result = loop {
+            match evt_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Event::Seed { resource, seed } => {
+                    assert_eq!((resource, seed.as_slice()), (0x10, &[5, 6, 7][..]));
+                    cmd_tx.send(Command::Key(Ok(vec![4, 5, 6]))).unwrap();
+                }
+                Event::Trace { tx: true, .. } => sent += 1,
+                Event::Trace { tx: false, .. } => received += 1,
+                Event::FlashDone(r) => break r,
+                _ => {}
+            }
+        };
+        assert_eq!(result, Ok(()));
+        assert!(sent > 5 && received > 5, "{sent} sent, {received} received");
+        cmd_tx.send(Command::Shutdown).unwrap();
+        handle.join().unwrap();
     }
 
     /// Everything that crosses the wire, both ways, ends up in the log.

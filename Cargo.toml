@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/toucanet", "crates/tuican", "crates/pelican"]
+members = ["crates/toucanet", "crates/tuican", "crates/pelican", "crates/telecan"]
 resolver = "3"
 
 [workspace.package]
@@ -13,6 +13,7 @@ authors = ["Alessandro Bridi <ale.bridi15@gmail.com>"]
 [workspace.dependencies]
 toucanet = { path = "crates/toucanet", version = "0.3.0" }
 anyhow = "1.0.104"
+clap = { version = "4.6.6", features = ["derive"] }
 crossbeam-channel = "0.5.17"
 directories = "6.0.0"
 embedded-can = "0.4.1"

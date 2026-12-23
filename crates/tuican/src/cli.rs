@@ -21,6 +21,17 @@ pub struct Cli {
     #[arg(long, value_name = "FILE")]
     pub rules: Option<PathBuf>,
 
+    /// Use an adapter of a telecan server: its `telecan://KEY@HOST` address
+    /// the first time, then just HOST. Name the interface with --channel
+    /// (`can0`, `virtual`), or pick it from a list.
+    #[arg(
+        long,
+        value_name = "ADDRESS",
+        global = true,
+        conflicts_with = "interface"
+    )]
+    pub server: Option<String>,
+
     /// Adapter to use: gs_usb, socketcan, slcan, virtual, or replay.
     #[arg(long, value_name = "KIND", global = true)]
     pub interface: Option<String>,

@@ -63,7 +63,7 @@ impl Settings {
                 t6: ms[4],
                 t7: ms[5],
             },
-            seed_key: self.seed_key.clone(),
+            seed_key: self.seed_key.clone().map(super::SeedKey::Library),
             start: self.start,
         }
     }

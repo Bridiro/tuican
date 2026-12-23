@@ -320,4 +320,29 @@ mod tests {
             "{text}"
         );
     }
+
+    /// Adding a server: from the interface picker to a prompt that says what is
+    /// wrong with an address, and never stores a bad one.
+    #[test]
+    fn a_server_is_added_from_the_interface_picker() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut app = App::new(tx, Config::default());
+        app.update(Action::OpenInterfacePicker);
+        let Mode::Picker(p) = &app.mode else {
+            panic!("no picker");
+        };
+        let row = p.rows.iter().position(|r| r.label == "add a server…");
+        let down = row.expect("offered") - p.index;
+        app.update(Action::PickerMove(down as i32));
+        app.update(Action::PickerAccept);
+        for c in format!("telecan://{}@pi", "a".repeat(200)).chars() {
+            app.update(Action::PromptChar(c));
+        }
+        assert!(
+            screen(&mut app).contains("aaa@pi"),
+            "the end is not in view"
+        );
+        app.update(Action::PromptSubmit);
+        assert!(screen(&mut app).contains("a telecan key is 64 hex digits"));
+    }
 }

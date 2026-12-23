@@ -136,6 +136,7 @@ impl App {
             PromptKind::SignalValue => self.commit_signal_value(&text),
             PromptKind::Period => self.commit_period(&text),
             PromptKind::RawSend => self.commit_raw_send(&text),
+            PromptKind::Server => self.add_server(&text),
             PromptKind::EditorName | PromptKind::EditorNumber => self.editor_prompted(kind, &text),
             PromptKind::FlashNumber => self.flash_prompted(&text),
         }

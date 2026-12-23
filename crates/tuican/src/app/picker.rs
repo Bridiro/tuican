@@ -1,31 +1,60 @@
 //! The interface, bitrate and DBC choosers.
 
 use super::action::Action;
+use super::remote::Source;
 use super::{App, Mode, Picker, PickerKind, PickerRow};
 use crate::bus::command::Command;
 use crate::dbc;
 use crate::transport::discover;
 use crate::transport::spec::{COMMON_BITRATES, DATA_BITRATES, TransportSpec};
+use toucanet::remote::{self, servers};
 
 impl App {
     pub fn open_interface_picker(&mut self, startup: bool) {
-        let found = discover::scan(self.config.bitrate);
-        let last = self.config.interface.clone();
-        let index = last
-            .as_ref()
-            .and_then(|l| found.iter().position(|c| c.spec.same_device(l)))
+        // Recordings go last: there can be many, and they are not live.
+        let (logs, mut rows): (Vec<_>, Vec<_>) = discover::scan(self.config.bitrate)
+            .into_iter()
+            .map(|c| (c.label, c.detail, Source::Adapter(c.spec)))
+            .partition(|r| matches!(r.2, Source::Adapter(TransportSpec::Replay { .. })));
+        rows.extend(servers::list().into_iter().map(|s| {
+            let label = format!("server {}", remote::short(&s));
+            (label, "telecan, over the network".into(), Source::Server(s))
+        }));
+        rows.push((
+            "add a server…".into(),
+            "by the address telecan prints".into(),
+            Source::AddServer,
+        ));
+        rows.extend(logs);
+        self.show_interfaces("interface".into(), rows, startup);
+    }
+
+    /// Label, detail and what choosing it means. The cursor starts on what was
+    /// used last.
+    pub(super) fn show_interfaces(
+        &mut self,
+        title: String,
+        rows: Vec<(String, String, Source)>,
+        startup: bool,
+    ) {
+        let last = self.config.interface.as_ref();
+        let index = rows
+            .iter()
+            .position(|(_, _, source)| match (source, last) {
+                (Source::Adapter(spec), Some(last)) => spec.same_device(last),
+                (Source::Server(s), Some(TransportSpec::Remote { server, .. })) => s == server,
+                _ => false,
+            })
             .unwrap_or(0);
+        let (rows, sources) = rows
+            .into_iter()
+            .map(|(label, detail, source)| (PickerRow { label, detail }, source))
+            .unzip();
         self.mode = Mode::Picker(Picker {
-            title: "interface".into(),
-            rows: found
-                .iter()
-                .map(|c| PickerRow {
-                    label: c.label.clone(),
-                    detail: c.detail.clone(),
-                })
-                .collect(),
+            title,
+            rows,
             index,
-            kind: PickerKind::Interface(found.into_iter().map(|c| c.spec).collect()),
+            kind: PickerKind::Interface(sources),
             startup,
             then_interface: false,
             query: String::new(),
@@ -175,6 +204,15 @@ impl App {
                     self.accept_picker();
                 }
             }
+            Action::DeleteSelected => {
+                if let PickerKind::Interface(sources) = &picker.kind
+                    && let Some(Source::Server(server)) = sources.get(picker.index)
+                {
+                    let (server, startup) = (server.clone(), picker.startup);
+                    self.forget_server(&server);
+                    self.open_interface_picker(startup);
+                }
+            }
             Action::Quit => self.quit(),
             _ => {}
         }
@@ -203,9 +241,12 @@ impl App {
         self.mode = Mode::Normal;
 
         match kind {
-            PickerKind::Interface(specs) => {
-                let Some(spec) = specs.into_iter().nth(index) else {
-                    return;
+            PickerKind::Interface(sources) => {
+                let spec = match sources.into_iter().nth(index) {
+                    Some(Source::Adapter(spec)) => spec,
+                    Some(Source::Server(server)) => return self.ask_server(server, startup),
+                    Some(Source::AddServer) => return self.prompt_server(),
+                    None => return,
                 };
                 if spec.needs_bitrate() {
                     self.open_bitrate_picker(spec, startup);

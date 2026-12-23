@@ -8,13 +8,13 @@
 //! firmware, or disconnect and leave it in the bootloader.
 //!
 //! It drives a plain [`Transport`], so the same code runs inside the bus
-//! thread for the TUI and directly on an adapter for `tuican flash`.
+//! thread and against a simulated target in the tests.
 
 mod seedkey;
 mod settings;
 pub mod srec;
 #[cfg(test)]
-mod target;
+pub(crate) mod target;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use embedded_can::Id;
 
 use crate::transport::{Frame, Payload, Transport, TransportError, dlc_to_len, len_to_dlc};
+pub use seedkey::compute as compute_key;
 pub use settings::Settings;
 pub use srec::Firmware;
 
@@ -94,11 +95,20 @@ pub struct Options {
     /// The byte sent with CONNECT (`-cm`); boards use it to pick a node.
     pub connect_mode: u8,
     pub timeouts: Timeouts,
-    /// The shared library holding `XCP_ComputeKeyFromSeed` (`-sk`).
-    pub seed_key: Option<PathBuf>,
+    /// Where the key comes from if the target turns out to be locked.
+    pub seed_key: Option<SeedKey>,
     /// Reset the target into the new firmware when done (BootCommander's
     /// default; `-ns` turns it off).
     pub start: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SeedKey {
+    /// The shared library holding `XCP_ComputeKeyFromSeed` (`-sk`).
+    Library(PathBuf),
+    /// Whoever started the flash works it out, as a remote client does with
+    /// the library it has and the server does not.
+    Ask,
 }
 
 impl Default for Options {
@@ -189,14 +199,17 @@ fn err_name(code: u8) -> &'static str {
 /// Flash `fw`. `progress` is called before every packet; returning `false`
 /// stops the job with [`FlashError::Cancelled`]. Waits for the bootloader
 /// indefinitely, as BootCommander does, so cancelling is how to give up.
+/// `ask` turns a seed into a key for [`SeedKey::Ask`].
 pub fn run(
     link: &mut dyn Transport,
     fw: &Firmware,
     opts: &Options,
+    ask: &mut KeyFn,
     progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<(), FlashError> {
     let mut key = |resource: u8, seed: &[u8]| match &opts.seed_key {
-        Some(lib) => seedkey::compute(lib, resource, seed),
+        Some(SeedKey::Library(lib)) => seedkey::compute(lib, resource, seed),
+        Some(SeedKey::Ask) => ask(resource, seed),
         None => Err(FlashError::Other(
             "the target is locked and needs a seed/key library".into(),
         )),
@@ -204,7 +217,8 @@ pub fn run(
     run_with(link, fw, opts, &mut key, progress)
 }
 
-type KeyFn<'a> = dyn FnMut(u8, &[u8]) -> Result<Vec<u8>, FlashError> + 'a;
+/// Resource and seed in, key out.
+pub type KeyFn<'a> = dyn FnMut(u8, &[u8]) -> Result<Vec<u8>, FlashError> + 'a;
 
 fn run_with(
     link: &mut dyn Transport,
@@ -582,7 +596,14 @@ mod tests {
         // Without a key the error says what is missing.
         let mut t = Target::new(8, false);
         t.seed = Some(vec![1, 2, 3, 4]);
-        let err = run(&mut t, &image(), &quick(), &mut |_| true).unwrap_err();
+        let err = run(
+            &mut t,
+            &image(),
+            &quick(),
+            &mut |_, _| unreachable!("not locked"),
+            &mut |_| true,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("seed/key"), "{err}");
     }
 
@@ -643,10 +664,16 @@ mod tests {
 
         let mut t = Target::new(8, false);
         let mut n = 0;
-        let r = run(&mut t, &image(), &quick(), &mut |p| {
-            n += 1;
-            p.phase != Phase::Programming || n < 10
-        });
+        let r = run(
+            &mut t,
+            &image(),
+            &quick(),
+            &mut |_, _| unreachable!("not locked"),
+            &mut |p| {
+                n += 1;
+                p.phase != Phase::Programming || n < 10
+            },
+        );
         assert!(matches!(r, Err(FlashError::Cancelled)));
         assert!(!t.finished);
     }

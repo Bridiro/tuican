@@ -1,8 +1,8 @@
 name: Release
 
 # Push a tag like v0.3.0 and everything below happens: binaries for every
-# target go onto a GitHub Release, the three crates go to crates.io (toucanet
-# first, since tuican and pelican depend on it), and only then does the
+# target go onto a GitHub Release, the four crates go to crates.io (toucanet
+# first, since the others depend on it), and only then does the
 # release become visible. Nothing is manual after the tag.
 #
 # One-time setup per crate, because crates.io can only trust a workflow for a
@@ -62,20 +62,12 @@ jobs:
             target: aarch64-apple-darwin
             os: macos-latest
             build-tool: cargo
-          - bin: tuican
-            target: x86_64-apple-darwin
-            os: macos-latest
-            build-tool: cargo
           # pelican: macOS (also as a .app, below) and x86_64 Linux. No ARM
           # Linux build. Linux is built natively on the oldest runner rather
           # than through Zig, because gpui links the desktop libraries, so
           # the glibc floor is that runner's (2.35).
           - bin: pelican
             target: aarch64-apple-darwin
-            os: macos-latest
-            build-tool: cargo
-          - bin: pelican
-            target: x86_64-apple-darwin
             os: macos-latest
             build-tool: cargo
           - bin: pelican
@@ -95,6 +87,21 @@ jobs:
             target: aarch64-unknown-linux-gnu.2.31
             os: ubuntu-latest
             build-tool: cargo-zigbuild
+          # telecan runs where the adapter is, usually a Pi.
+          - bin: telecan
+            target: aarch64-unknown-linux-gnu.2.31
+            os: ubuntu-latest
+            build-tool: cargo-zigbuild
+            extra: crates/telecan/telecan.service
+          - bin: telecan
+            target: x86_64-unknown-linux-gnu.2.31
+            os: ubuntu-latest
+            build-tool: cargo-zigbuild
+            extra: crates/telecan/telecan.service
+          - bin: telecan
+            target: aarch64-apple-darwin
+            os: macos-latest
+            build-tool: cargo
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -175,7 +182,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          for crate in toucanet tuican pelican; do
+          for crate in toucanet tuican pelican telecan; do
             code=$(curl -s -o /dev/null -w '%{http_code}' \
               -A "tuican-release (github.com/${GITHUB_REPOSITORY})" \
               "https://crates.io/api/v1/crates/$crate/$version")

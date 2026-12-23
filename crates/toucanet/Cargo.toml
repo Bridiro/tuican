@@ -20,11 +20,20 @@ vendored-libusb = ["rusb/vendored"]
 anyhow.workspace = true
 can-dbc = "10.0.0"
 crossbeam-channel.workspace = true
+directories.workspace = true
 embedded-can.workspace = true
 libloading = "0.9.1"
 rusb = "0.9.4"
 serde.workspace = true
 serialport = { version = "4.10.1", default-features = false }
+# The Noise protocol, for remote links; only the one cipher suite they use.
+snow = { version = "0.10.3", default-features = false, features = [
+    "std",
+    "use-chacha20poly1305",
+    "use-curve25519",
+    "use-getrandom",
+    "use-sha2",
+] }
 thiserror = "2.0.20"
 toml.workspace = true
 tracing.workspace = true

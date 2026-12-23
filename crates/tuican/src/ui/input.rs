@@ -36,6 +36,7 @@ pub fn map(key: KeyEvent, mode: &Mode, pending: Pending) -> Action {
             KeyCode::Up | KeyCode::Char('k') => Action::PickerMove(-1),
             KeyCode::Down | KeyCode::Char('j') => Action::PickerMove(1),
             KeyCode::Char(' ' | 'P') => Action::Plot,
+            KeyCode::Char('d') | KeyCode::Delete => Action::DeleteSelected,
             KeyCode::Char('q') => Action::Quit,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Action::Quit,
             _ => Action::None,

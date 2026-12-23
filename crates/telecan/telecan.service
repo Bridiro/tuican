@@ -1,0 +1,20 @@
+# /etc/systemd/system/telecan.service
+[Unit]
+Description=CAN adapters for tuican and pelican over the network
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/telecan --key-file %S/telecan/key
+Restart=always
+RestartSec=2
+
+# An account of its own that owns nothing but its key. The group is for serial
+# adapters; USB ones need the udev rule.
+DynamicUser=yes
+StateDirectory=telecan
+StateDirectoryMode=0700
+SupplementaryGroups=dialout
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

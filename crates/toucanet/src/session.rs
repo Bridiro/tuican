@@ -217,6 +217,8 @@ impl Session {
                 }
             }
             Event::FlashDone(result) => self.flash_done(result),
+            // For a server relaying a bus; a front end asks for neither.
+            Event::Trace { .. } | Event::Seed { .. } => {}
         }
     }
 

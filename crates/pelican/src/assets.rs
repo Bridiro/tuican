@@ -19,6 +19,7 @@ gpui_kit_assets::icon_assets!(
         Repeat,
         Send,
         SendHorizontal,
+        Server,
         Usb,
         Workflow,
         X,

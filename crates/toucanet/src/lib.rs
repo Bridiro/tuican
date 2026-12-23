@@ -9,6 +9,7 @@ pub mod canid;
 pub mod dbc;
 pub mod flash;
 pub mod plot;
+pub mod remote;
 pub mod rules;
 pub mod rx_table;
 pub mod session;

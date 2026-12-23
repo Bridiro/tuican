@@ -140,9 +140,9 @@ impl Transport for Slcan {
         if let Some(line) = self.take_line() {
             return Ok(parse_line(&line));
         }
-        self.port
-            .set_timeout(timeout.max(Duration::from_millis(1)))
-            .ok();
+        // Zero is "do not wait", except on Windows, where it is not defined.
+        let shortest = Duration::from_millis(cfg!(windows) as u64);
+        self.port.set_timeout(timeout.max(shortest)).ok();
         let mut buf = [0u8; 256];
         match self.port.read(&mut buf) {
             Ok(0) => Ok(None),

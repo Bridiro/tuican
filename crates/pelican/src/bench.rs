@@ -122,7 +122,8 @@ impl Bench {
         if let Some(path) = by_ext("log") {
             self.session.connect(TransportSpec::Replay { path });
         } else if let Some(last) = self.settings.interface.clone() {
-            let present = matches!(last, TransportSpec::Virtual)
+            // Whether a server is reachable only shows by trying.
+            let present = matches!(last, TransportSpec::Virtual | TransportSpec::Remote { .. })
                 || discover::scan(self.settings.bitrate)
                     .iter()
                     .any(|c| c.spec.same_device(&last));

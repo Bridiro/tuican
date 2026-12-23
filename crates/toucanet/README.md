@@ -12,6 +12,9 @@ A library that does everything those two apps do, without drawing anything:
 - **A bus thread** that owns the adapter, runs periodic sends, logs every frame
   in candump format and reconnects on its own. You talk to it through
   `bus::command::Command` and `bus::event::Event`.
+- **Remote adapters**: `remote` reaches the adapters of a
+  [telecan](https://crates.io/crates/telecan) server through the same commands
+  and events, encrypted.
 - **DBC** decoding and encoding, multiplexed signals included.
 - **Reaction rules** ("when this signal does that, set or send this"), loaded
   from and saved to a small TOML format.
