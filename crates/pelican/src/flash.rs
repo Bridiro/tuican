@@ -108,7 +108,13 @@ impl FlashView {
                 window,
                 move |this, _, ev: &SelectEvent<Vec<SharedString>>, window, cx| {
                     if let SelectEvent::Confirm(Some(name)) = ev
-                        && let Some(id) = this.bench.read(cx).session.message(name).map(|m| m.id)
+                        && let Some(id) = this
+                            .bench
+                            .read(cx)
+                            .flash()
+                            .session
+                            .message(name)
+                            .map(|m| m.id)
                     {
                         let text = canid::display(id).trim_start_matches("0x").to_string();
                         target.update(cx, |s, cx| s.set_value(text, window, cx));
@@ -122,10 +128,7 @@ impl FlashView {
             window,
             |this, bench, ev: &BenchEvent, window, cx| {
                 if *ev == BenchEvent::DbcLoaded {
-                    let names = message_names(bench, cx);
-                    for pick in [&this.tx_pick, &this.rx_pick] {
-                        pick.update(cx, |p, cx| p.set_items(names.clone(), window, cx));
-                    }
+                    this.offer_names(bench, window, cx);
                 }
             },
         ));
@@ -155,11 +158,51 @@ impl FlashView {
         }
     }
 
+    fn offer_names(&self, bench: &Entity<Bench>, window: &mut Window, cx: &mut Context<Self>) {
+        let names = message_names(bench, cx);
+        for pick in [&self.tx_pick, &self.rx_pick] {
+            pick.update(cx, |p, cx| p.set_items(names.clone(), window, cx));
+        }
+    }
+
+    /// Which network the board is on, when there are several.
+    fn network(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let bench = self.bench.read(cx);
+        if !bench.several() {
+            return None;
+        }
+        let ids: Vec<u32> = bench.channels.iter().map(|c| c.id).collect();
+        let at = ids.iter().position(|id| *id == bench.flash().id);
+        let tabs: Vec<Tab> = bench
+            .channels
+            .iter()
+            .map(|c| Tab::new().label(c.cfg.name.clone()))
+            .collect();
+        let busy = bench.channels.iter().any(|c| c.session.flashing());
+        let tabs = TabBar::new("flash-net")
+            .segmented()
+            .small()
+            .when_some(at, |t, i| t.selected_index(i))
+            .children(tabs)
+            .on_click(cx.listener(move |this, ix: &usize, window, cx| {
+                if busy {
+                    return;
+                }
+                let bench = this.bench.clone();
+                bench.update(cx, |b, cx| {
+                    b.flash_on = ids[*ix];
+                    cx.notify();
+                });
+                this.offer_names(&bench, window, cx);
+            }));
+        Some(ui::field("Network the board is on", tabs, cx).into_any_element())
+    }
+
     /// The frame format follows the link when the link says what it is:
     /// FD when a data rate is set, with BRS only for a faster data phase
     /// (BootCommander's rule).
     fn follow_link(&mut self, cx: &mut Context<Self>) {
-        let spec = self.bench.read(cx).session.spec.clone();
+        let spec = self.bench.read(cx).flash().session.spec.clone();
         if spec == self.matched {
             return;
         }
@@ -186,7 +229,7 @@ impl FlashView {
 
     /// Write each phase change and the end of a run into the log.
     fn note_progress(&mut self, cx: &mut Context<Self>) {
-        let s = &self.bench.read(cx).session;
+        let s = &self.bench.read(cx).flash().session;
         let Some(run) = &s.flash else {
             return;
         };
@@ -288,16 +331,16 @@ impl FlashView {
         self.commit(cx);
         self.bench.update(cx, |b, cx| {
             let Some(path) = b.settings.flash.firmware.clone() else {
-                b.session.status = "choose a firmware file first".into();
+                b.say("choose a firmware file first");
                 return;
             };
             // Read again: the file may have been rebuilt since it was chosen.
             match Firmware::load(&path) {
                 Ok(fw) => {
                     let options = b.settings.flash.options();
-                    b.session.start_flash(ui::file_name(&path), fw, options);
+                    b.flash_mut().start_flash(ui::file_name(&path), fw, options);
                 }
-                Err(e) => b.session.status = format!("{e:#}"),
+                Err(e) => b.say(format!("{e:#}")),
             }
             cx.notify();
         });
@@ -326,6 +369,7 @@ impl FlashView {
             (true, true) => 1,
             (true, false) => 2,
         };
+        let network = self.network(cx);
         let id_row = |label: &str, input: &Entity<InputState>, pick: &Entity<Names>| {
             ui::field(
                 label.to_string(),
@@ -380,6 +424,7 @@ impl FlashView {
 
         let ids = ui::card(cx)
             .child(ui::section("Bootloader ids", cx))
+            .children(network)
             .child(id_row("Host → target", &self.tx_id, &self.tx_pick))
             .child(id_row("Target → host", &self.rx_id, &self.rx_pick));
 
@@ -532,7 +577,7 @@ impl FlashView {
 
     fn run_panel(&self, p: &Pal, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
-        let s = &self.bench.read(cx).session;
+        let s = &self.bench.read(cx).flash().session;
         let up = s.link == Link::Up;
         let ready = up && matches!(self.image, Some(Ok(_)));
         let run = s.flash.as_ref();
@@ -622,7 +667,7 @@ impl FlashView {
                 })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.bench.update(cx, |b, cx| {
-                        b.session.cancel_flash();
+                        b.flash_mut().cancel_flash();
                         cx.notify();
                     })
                 }))
@@ -692,7 +737,7 @@ impl FlashView {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.log = RunLog::default();
                                     this.bench.update(cx, |b, cx| {
-                                        b.session.flash = None;
+                                        b.flash_mut().flash = None;
                                         cx.notify();
                                     })
                                 })),
@@ -742,6 +787,7 @@ fn capitalise(s: &str) -> String {
 fn message_names(bench: &Entity<Bench>, cx: &App) -> Vec<SharedString> {
     bench
         .read(cx)
+        .flash()
         .session
         .db
         .messages
@@ -756,6 +802,7 @@ impl Render for FlashView {
         let busy = self
             .bench
             .read(cx)
+            .flash()
             .session
             .flash
             .as_ref()

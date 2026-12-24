@@ -11,47 +11,60 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
+use crate::bench::Channel;
 use crate::workspace::Workspace;
 use crate::{
     Connect, Help, OpenDbc, OpenRules, SendSelected, ShowFlash, ShowPlot, ShowRules, ShowTraffic,
     ToggleLog,
 };
 
-/// What a palette row does once chosen.
+/// What a palette row does once chosen. Messages come with their channel.
 pub enum Cmd {
     Action(Box<dyn Action>),
     /// Show a message in the traffic table and inspector.
-    Select(String),
+    Select(u32, String),
     /// Put a message on the transmit list and select it.
-    Transmit(String),
-    SendOnce(String),
-    StopCyclic(String),
+    Transmit(u32, String),
+    SendOnce(u32, String),
+    StopCyclic(u32, String),
     Plot {
+        channel: u32,
         message: String,
         signal: String,
         unit: String,
     },
-    ToggleRule(usize),
+    ToggleRule(u16),
+    EditRule(u16),
+    AddChannel,
+    /// Open the settings of a channel.
+    Channel(u32),
+    AddDbc(u32),
 }
 
 impl Clone for Cmd {
     fn clone(&self) -> Self {
         match self {
             Cmd::Action(a) => Cmd::Action(a.boxed_clone()),
-            Cmd::Select(n) => Cmd::Select(n.clone()),
-            Cmd::Transmit(n) => Cmd::Transmit(n.clone()),
-            Cmd::SendOnce(n) => Cmd::SendOnce(n.clone()),
-            Cmd::StopCyclic(n) => Cmd::StopCyclic(n.clone()),
+            Cmd::Select(c, n) => Cmd::Select(*c, n.clone()),
+            Cmd::Transmit(c, n) => Cmd::Transmit(*c, n.clone()),
+            Cmd::SendOnce(c, n) => Cmd::SendOnce(*c, n.clone()),
+            Cmd::StopCyclic(c, n) => Cmd::StopCyclic(*c, n.clone()),
             Cmd::Plot {
+                channel,
                 message,
                 signal,
                 unit,
             } => Cmd::Plot {
+                channel: *channel,
                 message: message.clone(),
                 signal: signal.clone(),
                 unit: unit.clone(),
             },
             Cmd::ToggleRule(i) => Cmd::ToggleRule(*i),
+            Cmd::EditRule(i) => Cmd::EditRule(*i),
+            Cmd::AddChannel => Cmd::AddChannel,
+            Cmd::Channel(c) => Cmd::Channel(*c),
+            Cmd::AddDbc(c) => Cmd::AddDbc(*c),
         }
     }
 }
@@ -59,7 +72,6 @@ impl Clone for Cmd {
 /// Every row for the current state, each with what it runs.
 fn entries(workspace: &Entity<Workspace>, cx: &App) -> Vec<(CommandItem, Cmd)> {
     let bench = workspace.read(cx).bench(cx);
-    let s = &bench.session;
     let action = |label: &str, icon: IconName, a: Box<dyn Action>| {
         (
             CommandItem::new()
@@ -72,7 +84,7 @@ fn entries(workspace: &Entity<Workspace>, cx: &App) -> Vec<(CommandItem, Cmd)> {
     let mut out = vec![
         action("Connect…", IconName::Plug, Box::new(Connect)),
         action(
-            if s.logging.is_some() {
+            if bench.logging() {
                 "Stop recording"
             } else {
                 "Start recording"
@@ -89,42 +101,101 @@ fn entries(workspace: &Entity<Workspace>, cx: &App) -> Vec<(CommandItem, Cmd)> {
             IconName::Send,
             Box::new(SendSelected),
         ),
-        action("Open a DBC…", IconName::FileText, Box::new(OpenDbc)),
         action("Open rules…", IconName::File, Box::new(OpenRules)),
         action("Keyboard shortcuts", IconName::Keyboard, Box::new(Help)),
     ];
-    let transmit = bench.transmit();
+    let several = bench.several();
+    if !several {
+        out.push(action("Add a DBC…", IconName::FileText, Box::new(OpenDbc)));
+    }
+    out.push((
+        CommandItem::new()
+            .label("Add a channel")
+            .icon(IconName::Plus)
+            .keywords(["network", "adapter"]),
+        Cmd::AddChannel,
+    ));
+    for c in &bench.channels {
+        if several {
+            let name = &c.cfg.name;
+            out.push((
+                CommandItem::new()
+                    .label(format!("Add a DBC to {name}…"))
+                    .icon(IconName::FileText),
+                Cmd::AddDbc(c.id),
+            ));
+            out.push((
+                CommandItem::new()
+                    .label(format!("Channel {name}…"))
+                    .icon(IconName::Plug)
+                    .keywords(["connect", "adapter"]),
+                Cmd::Channel(c.id),
+            ));
+        }
+        messages(c, several, &mut out);
+    }
+    for r in &bench.rules {
+        let (on, name) = (r.rule.enabled, &r.rule.name);
+        out.push((
+            CommandItem::new()
+                .label(format!(
+                    "{} rule {name}",
+                    if on { "Disable" } else { "Enable" }
+                ))
+                .icon(IconName::Workflow)
+                .checked(on),
+            Cmd::ToggleRule(r.id),
+        ));
+        out.push((
+            CommandItem::new()
+                .label(format!("Edit rule {name}"))
+                .icon(IconName::Workflow),
+            Cmd::EditRule(r.id),
+        ));
+    }
+    out
+}
+
+/// What can be done with each message and signal of a channel.
+fn messages(c: &Channel, several: bool, out: &mut Vec<(CommandItem, Cmd)>) {
+    let s = &c.session;
+    let transmit = c.transmit();
     for m in &s.db.messages {
+        let name = if several {
+            format!("{} {}", c.cfg.name, m.name)
+        } else {
+            m.name.clone()
+        };
         let id = toucanet::canid::display(m.id);
         out.push((
             CommandItem::new()
-                .label(format!("Select {}", m.name))
+                .label(format!("Select {name}"))
                 .icon(IconName::Search)
                 .keywords([id.clone()]),
-            Cmd::Select(m.name.clone()),
+            Cmd::Select(c.id, m.name.clone()),
         ));
         if !transmit.contains(&m.name) {
             out.push((
                 CommandItem::new()
-                    .label(format!("Transmit {}", m.name))
+                    .label(format!("Transmit {name}"))
                     .icon(IconName::SendHorizontal)
                     .keywords([id.clone(), "send".into(), "add".into()]),
-                Cmd::Transmit(m.name.clone()),
+                Cmd::Transmit(c.id, m.name.clone()),
             ));
         }
         out.push((
             CommandItem::new()
-                .label(format!("Send {} once", m.name))
+                .label(format!("Send {name} once"))
                 .icon(IconName::Send)
                 .keywords([id.clone()]),
-            Cmd::SendOnce(m.name.clone()),
+            Cmd::SendOnce(c.id, m.name.clone()),
         ));
         if s.cyclic.contains_key(&m.name) {
             out.push((
                 CommandItem::new()
-                    .label(format!("Stop repeating {}", m.name))
+                    .label(format!("Stop repeating {name}"))
                     .icon(IconName::Pause),
-                Cmd::StopCyclic(m.name.clone()),
+                Cmd::StopCyclic(c.id, m.name.clone()),
             ));
         }
         for sig in &m.signals {
@@ -132,14 +203,14 @@ fn entries(workspace: &Entity<Workspace>, cx: &App) -> Vec<(CommandItem, Cmd)> {
             out.push((
                 CommandItem::new()
                     .label(format!(
-                        "{} {}.{}",
+                        "{} {name}.{}",
                         if on { "Unplot" } else { "Plot" },
-                        m.name,
                         sig.name
                     ))
                     .icon(IconName::ChartSpline)
                     .checked(on),
                 Cmd::Plot {
+                    channel: c.id,
                     message: m.name.clone(),
                     signal: sig.name.clone(),
                     unit: sig.unit.clone(),
@@ -147,20 +218,6 @@ fn entries(workspace: &Entity<Workspace>, cx: &App) -> Vec<(CommandItem, Cmd)> {
             ));
         }
     }
-    for (i, r) in s.rules.rules.iter().enumerate() {
-        out.push((
-            CommandItem::new()
-                .label(format!(
-                    "{} rule {}",
-                    if r.enabled { "Disable" } else { "Enable" },
-                    r.name
-                ))
-                .icon(IconName::Workflow)
-                .checked(r.enabled),
-            Cmd::ToggleRule(i),
-        ));
-    }
-    out
 }
 
 /// Open the palette, starting with `query` typed in.

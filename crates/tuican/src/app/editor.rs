@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use super::action::{Action, Pane};
 use super::{App, Mode, Picker, PickerKind, PickerRow, PromptKind, trim};
-use crate::rules::{self, Act, Condition, Op, Rule, Source};
+use crate::rules::{self, Act, Condition, Do, Op, Rule, Source, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Slot {
@@ -261,14 +261,7 @@ impl App {
                 let b = match row {
                     Row::Cond(Slot::All, i) => &ed.rule.all[i],
                     Row::Cond(Slot::Any, i) => &ed.rule.any[i],
-                    _ => &Condition {
-                        source: Source::Rx,
-                        message: String::new(),
-                        signal: String::new(),
-                        op: Op::Eq,
-                        value: 0.0,
-                        seen: None,
-                    },
+                    _ => &Condition::default(),
                 };
                 ed.building = Some(start(
                     b.source,
@@ -281,22 +274,24 @@ impl App {
                 self.editor_step(Step::Source);
             }
             Row::Act(i) => {
-                let b = match &ed.rule.then[i] {
-                    Act::Set {
-                        message,
-                        signal,
-                        value,
-                    } => start(Source::Tx, message, signal, Op::Eq, Kind::Set, *value),
-                    Act::Send { message } => {
-                        start(Source::Tx, message, "", Op::Eq, Kind::Send, 0.0)
-                    }
-                    Act::Cyclic { message, period_ms } => {
-                        start(Source::Tx, message, "", Op::Eq, Kind::Cyclic, *period_ms)
-                    }
-                    Act::Stop { message } => {
-                        start(Source::Tx, message, "", Op::Eq, Kind::Stop, 0.0)
+                let act = &ed.rule.then[i];
+                let (signal, value) = match act.set.first() {
+                    Some((s, Value::Fixed(v))) => (s.as_str(), *v),
+                    Some((s, Value::From { .. })) => (s.as_str(), 0.0),
+                    None => ("", 0.0),
+                };
+                let (kind, value) = match act.what {
+                    Do::Set => (Kind::Set, value),
+                    Do::Send => (Kind::Send, 0.0),
+                    Do::Cyclic(ms) => (Kind::Cyclic, ms),
+                    Do::Stop => (Kind::Stop, 0.0),
+                    Do::Mirror => {
+                        self.session.status =
+                            "a mirror needs several channels: edit it in pelican".into();
+                        return;
                     }
                 };
+                let b = start(Source::Tx, &act.message, signal, Op::Eq, kind, value);
                 ed.building = Some(b);
                 self.editor_step(Step::Kind);
             }
@@ -543,29 +538,43 @@ impl App {
             signal: b.signal.clone(),
             op: b.op,
             value: b.value,
-            seen: None,
+            ..Default::default()
         };
-        let act = || match b.kind {
-            Kind::Set => Act::Set {
-                message: b.message.clone(),
-                signal: b.signal.clone(),
-                value: b.value,
-            },
-            Kind::Send => Act::Send {
-                message: b.message.clone(),
-            },
-            Kind::Cyclic => Act::Cyclic {
-                message: b.message.clone(),
-                period_ms: b.value,
-            },
-            Kind::Stop => Act::Stop {
-                message: b.message.clone(),
-            },
+        let act = || {
+            let what = match b.kind {
+                Kind::Set => Do::Set,
+                Kind::Send => Do::Send,
+                Kind::Cyclic => Do::Cyclic(b.value),
+                Kind::Stop => Do::Stop,
+            };
+            let mut act = Act::new(what, "", b.message.clone());
+            if what == Do::Set {
+                act.set = vec![(b.signal.clone(), Value::Fixed(b.value))];
+            }
+            act
         };
         match b.at {
-            Row::Cond(slot, i) => ed.conditions(slot)[i] = cond(),
+            Row::Cond(slot, i) => {
+                let old = &mut ed.conditions(slot)[i];
+                let mut new = cond();
+                if new.message == old.message {
+                    new.channel = std::mem::take(&mut old.channel);
+                }
+                *old = new;
+            }
             Row::AddCond(slot) => ed.conditions(slot).push(cond()),
-            Row::Act(i) => ed.rule.then[i] = act(),
+            Row::Act(i) => {
+                let old = &mut ed.rule.then[i];
+                let mut new = act();
+                // What this form does not show must not get lost in it.
+                if new.message == old.message {
+                    new.channel = std::mem::take(&mut old.channel);
+                    if new.set.is_empty() && new.what != Do::Stop {
+                        new.set = std::mem::take(&mut old.set);
+                    }
+                }
+                *old = new;
+            }
             Row::AddAct => ed.rule.then.push(act()),
             _ => {}
         }
@@ -589,7 +598,7 @@ impl App {
             return;
         };
         let rule = &ed.rule;
-        let problem = if rule.all.is_empty() && rule.any.is_empty() {
+        let problem = if rule.on.is_empty() && rule.all.is_empty() && rule.any.is_empty() {
             Some("add a condition first: a rule without one never fires")
         } else if rule.then.is_empty() {
             Some("add an action first: a rule without one does nothing")

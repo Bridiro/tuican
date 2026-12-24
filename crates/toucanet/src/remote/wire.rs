@@ -22,6 +22,8 @@ pub const MIN_MESSAGE: usize = 320;
 
 /// [`Reply::Hello`] capability: the server can flash OpenBLT boards itself.
 pub const CAP_FLASH: u32 = 1;
+/// The server can run rules across the interfaces one client opened.
+pub const CAP_RULES: u32 = 2;
 
 const FD: u8 = 1;
 const BRS: u8 = 2;
@@ -51,14 +53,21 @@ pub enum Request {
         id: Id,
         data: Payload,
     },
-    /// Arm or replace one periodic send; `slot` is the client's name for it.
+    /// Send a frame of just this kind, however short.
+    Forward(Frame),
+    /// Arm or replace one periodic send; `slot` is the client's number for it.
     SetCyclic {
         slot: u16,
+        /// The message it sends, for rules at the server; may be empty.
+        name: String,
         period: Duration,
         id: Id,
         data: Payload,
     },
-    ClearCyclic(u16),
+    ClearCyclic {
+        slot: u16,
+        name: String,
+    },
     ClearAllCyclic,
     /// Report the frames `Rx` leaves out, so the client can keep a full log.
     Trace(bool),
@@ -75,6 +84,21 @@ pub enum Request {
     CancelFlash,
     /// The answer to `Seed`.
     Key(Result<Vec<u8>, String>),
+    /// A signal of a message we send was set.
+    Value {
+        message: String,
+        signal: String,
+        value: f64,
+    },
+    /// A piece of the rules to run; the last one puts them to work.
+    Rules {
+        /// The same on every connection of one client.
+        bench: u64,
+        last: bool,
+        /// What the rules call the interface open on this connection.
+        channel: String,
+        text: Vec<u8>,
+    },
 }
 
 /// Server to client.
@@ -124,6 +148,27 @@ pub enum Reply {
     Seed {
         resource: u8,
         seed: Vec<u8>,
+    },
+    /// A rule at the server sent this frame.
+    Sent {
+        at: u64,
+        frame: Frame,
+    },
+    /// A rule at the server set a signal of a message we send.
+    Value {
+        message: String,
+        signal: String,
+        value: f64,
+    },
+    /// A rule at the server started, re-timed or stopped a periodic send.
+    Cyclic {
+        slot: u16,
+        name: String,
+        armed: Option<(Id, Payload, Duration)>,
+    },
+    Fired {
+        rule: u16,
+        count: u64,
     },
 }
 
@@ -181,6 +226,17 @@ fn put_frame(out: &mut Vec<u8>, id: Id, flags: u8, data: &Payload) {
     out.extend(&**data);
 }
 
+fn put_period(out: &mut Vec<u8>, period: Duration) {
+    let us = u32::try_from(period.as_micros()).unwrap_or(u32::MAX);
+    out.extend(us.to_le_bytes());
+}
+
+fn put_value(out: &mut Vec<u8>, message: &str, signal: &str, value: f64) {
+    out.extend(value.to_le_bytes());
+    put_str(out, message);
+    put_str(out, signal);
+}
+
 fn put_result(out: &mut Vec<u8>, r: Result<&[u8], &String>) {
     match r {
         Ok(data) => {
@@ -231,6 +287,24 @@ impl<'a> Body<'a> {
             .chars()
             .filter(|c| !c.is_control())
             .collect())
+    }
+
+    /// A string added to a body later, which an older peer leaves out.
+    fn str_if_any(&mut self) -> Result<String, Malformed> {
+        if self.0.is_empty() {
+            Ok(String::new())
+        } else {
+            self.str()
+        }
+    }
+
+    /// Value, message, signal. A number nothing can be set to is refused.
+    fn value(&mut self) -> Result<(String, String, f64), Malformed> {
+        let value = f64::from_le_bytes(self.array()?);
+        if !value.is_finite() {
+            return Err(Malformed);
+        }
+        Ok((self.str()?, self.str()?, value))
     }
 
     fn id(&mut self) -> Result<Id, Malformed> {
@@ -295,18 +369,27 @@ impl Request {
             }),
             Self::Close => record(out, 0x04, |_| {}),
             Self::Send { id, data } => record(out, 0x05, |b| put_frame(b, *id, 0, data)),
+            Self::Forward(f) => record(out, 0x05, |b| put_frame(b, f.id, frame_flags(f), &f.data)),
             Self::SetCyclic {
                 slot,
+                name,
                 period,
                 id,
                 data,
             } => record(out, 0x06, |b| {
                 b.extend(slot.to_le_bytes());
-                let us = u32::try_from(period.as_micros()).unwrap_or(u32::MAX);
-                b.extend(us.to_le_bytes());
+                put_period(b, *period);
                 put_frame(b, *id, 0, data);
+                if !name.is_empty() {
+                    put_str(b, name);
+                }
             }),
-            Self::ClearCyclic(slot) => record(out, 0x07, |b| b.extend(slot.to_le_bytes())),
+            Self::ClearCyclic { slot, name } => record(out, 0x07, |b| {
+                b.extend(slot.to_le_bytes());
+                if !name.is_empty() {
+                    put_str(b, name);
+                }
+            }),
             Self::ClearAllCyclic => record(out, 0x08, |_| {}),
             Self::Trace(on) => record(out, 0x09, |b| b.push(*on as u8)),
             Self::FlashData { addr, data } => record(out, 0x0A, |b| {
@@ -333,6 +416,22 @@ impl Request {
             Self::Key(key) => record(out, 0x0D, |b| {
                 put_result(b, key.as_ref().map(Vec::as_slice))
             }),
+            Self::Value {
+                message,
+                signal,
+                value,
+            } => record(out, 0x0E, |b| put_value(b, message, signal, *value)),
+            Self::Rules {
+                bench,
+                last,
+                channel,
+                text,
+            } => record(out, 0x0F, |b| {
+                b.extend(bench.to_le_bytes());
+                b.push(*last as u8);
+                put_str(b, channel);
+                b.extend(text);
+            }),
         }
     }
 
@@ -354,8 +453,12 @@ impl Request {
             },
             0x04 => Self::Close,
             0x05 => {
-                let (id, _, data) = b.frame()?;
-                Self::Send { id, data }
+                let f = b.frame()?;
+                if f.1 == 0 {
+                    Self::Send { id: f.0, data: f.2 }
+                } else {
+                    Self::Forward(to_frame(f))
+                }
             }
             0x06 => {
                 let slot = b.u16()?;
@@ -363,12 +466,16 @@ impl Request {
                 let (id, _, data) = b.frame()?;
                 Self::SetCyclic {
                     slot,
+                    name: b.str_if_any()?,
                     period,
                     id,
                     data,
                 }
             }
-            0x07 => Self::ClearCyclic(b.u16()?),
+            0x07 => Self::ClearCyclic {
+                slot: b.u16()?,
+                name: b.str_if_any()?,
+            },
             0x08 => Self::ClearAllCyclic,
             0x09 => Self::Trace(b.u8()? != 0),
             0x0A => Self::FlashData {
@@ -404,6 +511,20 @@ impl Request {
             }
             0x0C => Self::CancelFlash,
             0x0D => Self::Key(b.result()?),
+            0x0E => {
+                let (message, signal, value) = b.value()?;
+                Self::Value {
+                    message,
+                    signal,
+                    value,
+                }
+            }
+            0x0F => Self::Rules {
+                bench: b.u64()?,
+                last: b.u8()? != 0,
+                channel: b.str()?,
+                text: b.0.to_vec(),
+            },
             _ => return Ok(None),
         }))
     }
@@ -478,6 +599,27 @@ impl Reply {
                 b.push(*resource);
                 b.extend(seed);
             }),
+            Self::Sent { at, frame } => record(out, 0x8F, |b| {
+                b.extend(at.to_le_bytes());
+                put_frame(b, frame.id, frame_flags(frame), &frame.data);
+            }),
+            Self::Value {
+                message,
+                signal,
+                value,
+            } => record(out, 0x90, |b| put_value(b, message, signal, *value)),
+            Self::Cyclic { slot, name, armed } => record(out, 0x91, |b| {
+                b.extend(slot.to_le_bytes());
+                put_str(b, name);
+                if let Some((id, data, period)) = armed {
+                    put_period(b, *period);
+                    put_frame(b, *id, 0, data);
+                }
+            }),
+            Self::Fired { rule, count } => record(out, 0x92, |b| {
+                b.extend(rule.to_le_bytes());
+                b.extend(count.to_le_bytes());
+            }),
         }
     }
 
@@ -550,6 +692,33 @@ impl Reply {
                 resource: b.u8()?,
                 seed: b.0.to_vec(),
             },
+            0x8F => Self::Sent {
+                at: b.u64()?,
+                frame: to_frame(b.frame()?),
+            },
+            0x90 => {
+                let (message, signal, value) = b.value()?;
+                Self::Value {
+                    message,
+                    signal,
+                    value,
+                }
+            }
+            0x91 => Self::Cyclic {
+                slot: b.u16()?,
+                name: b.str()?,
+                armed: if b.0.is_empty() {
+                    None
+                } else {
+                    let period = Duration::from_micros(b.u32()? as u64);
+                    let (id, _, data) = b.frame()?;
+                    Some((id, data, period))
+                },
+            },
+            0x92 => Self::Fired {
+                rule: b.u16()?,
+                count: b.u64()?,
+            },
             _ => return Ok(None),
         }))
     }
@@ -619,12 +788,22 @@ mod tests {
         out.clear();
         Request::SetCyclic {
             slot: 1,
+            name: String::new(),
             period: Duration::from_millis(10),
             id: id(0x18FF_1234, true),
             data: Payload::new(&[1]),
         }
         .encode(&mut out);
         assert_eq!(hex(&out), "0d00060100102700003412ff98000101");
+
+        out.clear();
+        Request::Value {
+            message: "M".into(),
+            signal: "s".into(),
+            value: 1.0,
+        }
+        .encode(&mut out);
+        assert_eq!(hex(&out), "0c000e000000000000f03f014d0173");
 
         out.clear();
         Reply::Rx {
@@ -643,7 +822,36 @@ mod tests {
             Request::Ping,
             Request::Scan,
             Request::Close,
-            Request::ClearCyclic(9),
+            Request::Forward(Frame {
+                fd: true,
+                ..Frame::new(id(5, false), Payload::new(&[1]))
+            }),
+            Request::SetCyclic {
+                slot: 2,
+                name: "Motor".into(),
+                period: Duration::from_millis(1),
+                id: id(5, false),
+                data: Payload::new(&[1]),
+            },
+            Request::ClearCyclic {
+                slot: 9,
+                name: String::new(),
+            },
+            Request::ClearCyclic {
+                slot: 9,
+                name: "Motor".into(),
+            },
+            Request::Value {
+                message: "Motor".into(),
+                signal: "speed".into(),
+                value: -0.1,
+            },
+            Request::Rules {
+                bench: 7,
+                last: true,
+                channel: "Body".into(),
+                text: b"rev = 1".to_vec(),
+            },
             Request::ClearAllCyclic,
             Request::Trace(true),
             Request::FlashData {
@@ -722,6 +930,23 @@ mod tests {
                 resource: 0x10,
                 seed: vec![9, 8],
             },
+            Reply::Sent { at: 7, frame: fd },
+            Reply::Value {
+                message: "Motor".into(),
+                signal: "speed".into(),
+                value: 1e9,
+            },
+            Reply::Cyclic {
+                slot: 0x8000,
+                name: "Motor".into(),
+                armed: Some((id(1, false), Payload::new(&[]), Duration::from_millis(5))),
+            },
+            Reply::Cyclic {
+                slot: 0x8000,
+                name: "Motor".into(),
+                armed: None,
+            },
+            Reply::Fired { rule: 3, count: 12 },
         ];
         let mut out = Vec::new();
         replies.iter().for_each(|r| r.encode(&mut out));

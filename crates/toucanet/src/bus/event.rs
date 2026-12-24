@@ -1,8 +1,11 @@
 //! Bus → UI. Note there is no "decoded" anything here: the bus never sees a DBC.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crate::transport::{Frame, TransportSpec};
+use embedded_can::Id;
+
+use crate::session::CyclicEntry;
+use crate::transport::{Frame, Payload, TransportSpec};
 
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
@@ -34,6 +37,8 @@ pub enum Event {
         /// True when this is the link coming back by itself, not a fresh
         /// connect. The periodic sends were kept and are already running again.
         resumed: bool,
+        /// Whether the other end can run rules itself.
+        rules: bool,
     },
     ConnectFailed(String),
     Disconnected {
@@ -59,4 +64,31 @@ pub enum Event {
     },
     /// The flash job ended: `Err` carries what went wrong.
     FlashDone(Result<(), String>),
+    /// A rule sent this frame.
+    Sent(Frame, Instant),
+    /// A rule set a signal of a message we send.
+    Value {
+        message: String,
+        signal: String,
+        value: f64,
+    },
+    /// A rule started, re-timed or stopped (`None`) a periodic send.
+    Cyclic {
+        message: String,
+        armed: Option<(Id, Payload, Duration)>,
+    },
+    /// How often a rule has fired, by the number it was given.
+    Fired {
+        rule: u16,
+        count: u64,
+    },
+}
+
+impl Event {
+    pub fn cyclic(message: &str, entry: Option<&CyclicEntry>) -> Self {
+        Event::Cyclic {
+            message: message.to_string(),
+            armed: entry.map(|e| (e.id, e.data, e.period)),
+        }
+    }
 }

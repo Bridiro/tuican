@@ -1,6 +1,6 @@
 [package]
 name = "pelican"
-description = "A desktop CAN bench: send, watch, plot, flash, and build reaction rules as a graph"
+description = "A desktop CAN bench: send, watch, plot, flash, and wire up rules across several networks"
 version.workspace = true
 edition.workspace = true
 # No rust-version: gpui tracks the latest stable compiler, and so does pelican.

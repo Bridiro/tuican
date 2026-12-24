@@ -1,6 +1,7 @@
 //! telecan: a machine's CAN adapters, for tuican and pelican elsewhere.
 
 mod server;
+mod service;
 
 use std::io::IsTerminal;
 use std::net::{IpAddr, TcpListener, UdpSocket};
@@ -18,7 +19,7 @@ use toucanet::remote::{Address, Key, PORT, servers, with_port};
 )]
 struct Cli {
     /// Address to listen on [default: every address].
-    #[arg(long, value_name = "IP")]
+    #[arg(long, value_name = "IP", global = true)]
     listen: Option<IpAddr>,
 
     #[arg(long, value_name = "PORT", default_value_t = PORT, global = true)]
@@ -29,7 +30,7 @@ struct Cli {
     key_file: Option<PathBuf>,
 
     /// What clients see this machine called [default: its host name].
-    #[arg(long)]
+    #[arg(long, global = true)]
     name: Option<String>,
 
     #[command(subcommand)]
@@ -45,26 +46,63 @@ enum Command {
         #[arg(long)]
         new: bool,
     },
+    /// Run in the background from now on, and whenever this machine starts.
+    /// Needs sudo and systemd. Takes the same options as running it; run it
+    /// again to change them or after an update.
+    Install,
+    /// Stop running in the background. The key is kept.
+    Uninstall,
 }
 
 fn main() -> anyhow::Result<()> {
     let args = Cli::parse();
+    if args.key_file.is_some() && matches!(args.command, Some(Command::Install)) {
+        bail!(
+            "--key-file does not go with install: the service keeps its own key in {}",
+            service::KEY
+        );
+    }
+    let service = matches!(args.command, Some(Command::Key { .. })) && service::installed();
     let key_file = match args.key_file {
         Some(p) => p,
+        None if service => service::KEY.into(),
         None => directories::ProjectDirs::from("", "", "telecan")
             .context("no home directory; pass --key-file")?
             .config_dir()
             .join("key"),
     };
 
-    if let Some(Command::Key { new }) = args.command {
-        let key = if new {
-            make_key(&key_file)?
-        } else {
-            load_key(&key_file)?
-        };
-        println!("{}", address(key, args.port).to_url());
-        return Ok(());
+    match args.command {
+        None => {}
+        Some(Command::Key { new }) => {
+            let key = if new {
+                make_key(&key_file)?
+            } else {
+                load_key(&key_file)?
+            };
+            println!("{}", address(key, args.port).to_url());
+            if new && service {
+                eprintln!("In use after `sudo systemctl restart telecan`.");
+            }
+            return Ok(());
+        }
+        Some(Command::Install) => {
+            service::install(args.listen, args.port, args.name.as_deref())?;
+            let key = load_key(Path::new(service::KEY))?;
+            println!("telecan is running, and will start with this machine.\n");
+            println!("Paste this into tuican or pelican (it contains the key):\n");
+            println!("  {}\n", address(key, args.port).to_url());
+            println!("`sudo telecan key` shows it again, `journalctl -u telecan` what it does.");
+            return Ok(());
+        }
+        Some(Command::Uninstall) => {
+            service::uninstall()?;
+            println!(
+                "telecan no longer runs in the background. Its key is still in {}.",
+                service::KEY
+            );
+            return Ok(());
+        }
     }
 
     // The journal adds its own time and level colours.
@@ -121,6 +159,15 @@ fn make_key(path: &Path) -> anyhow::Result<Key> {
     let key = Key::generate();
     servers::write_private(path, &format!("{}\n", key.to_hex()))
         .with_context(|| format!("cannot write {}", path.display()))?;
+    // Made with sudo for the service, it has to be the service's to read.
+    #[cfg(unix)]
+    if let Some(Ok(dir)) = path.parent().map(std::fs::metadata) {
+        use std::os::unix::fs::{MetadataExt, chown};
+        if std::fs::metadata(path).is_ok_and(|f| f.uid() != dir.uid()) {
+            chown(path, Some(dir.uid()), Some(dir.gid()))
+                .with_context(|| format!("cannot hand over {}", path.display()))?;
+        }
+    }
     Ok(key)
 }
 

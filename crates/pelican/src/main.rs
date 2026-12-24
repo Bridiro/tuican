@@ -1,15 +1,16 @@
 //! pelican: a desktop CAN bench on the toucanet engine.
 //!
-//! One [`bench::Bench`] entity owns the engine's session and is fed by the
-//! bus thread; every view reads it and asks it to act. The pages are gpui
+//! One [`bench::Bench`] entity owns a channel for each network and is fed by
+//! their bus threads; every view reads it and asks it to act. The pages are gpui
 //! entities of their own, so a busy traffic table re-renders without
-//! touching the rules graph or the flash form.
+//! touching the rule editor or the flash form.
 
 mod assets;
 mod bench;
 mod connect;
 mod flash;
-mod graph;
+mod map;
+mod menu;
 mod palette;
 mod plot;
 mod rules;
@@ -48,6 +49,10 @@ actions!(
         TogglePause,
         SelectPrev,
         SelectNext,
+        PickPrev,
+        PickNext,
+        PickConfirm,
+        PickClose,
     ]
 );
 
@@ -134,6 +139,17 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(primary!("s"), SaveRules, Some("Rules")),
         KeyBinding::new("backspace", DeleteSelected, Some("Rules")),
         KeyBinding::new("delete", DeleteSelected, Some("Rules")),
+        KeyBinding::new("escape", PickClose, Some("Rules")),
+        KeyBinding::new("escape", PickClose, Some("Rules > Input")),
+        // Over the arrows and return of the search field inside.
+        KeyBinding::new("up", PickPrev, Some("Picker")),
+        KeyBinding::new("down", PickNext, Some("Picker")),
+        KeyBinding::new("enter", PickConfirm, Some("Picker")),
+        KeyBinding::new("escape", PickClose, Some("Picker")),
+        KeyBinding::new("up", PickPrev, Some("Picker > Input")),
+        KeyBinding::new("down", PickNext, Some("Picker > Input")),
+        KeyBinding::new("enter", PickConfirm, Some("Picker > Input")),
+        KeyBinding::new("escape", PickClose, Some("Picker > Input")),
         KeyBinding::new(primary!("="), ZoomIn, Some("Plot")),
         KeyBinding::new(primary!("-"), ZoomOut, Some("Plot")),
     ]);
@@ -143,7 +159,7 @@ fn menus() -> Vec<Menu> {
     vec![
         Menu::new("pelican").items([MenuItem::action("Quit pelican", Quit)]),
         Menu::new("File").items([
-            MenuItem::action("Open DBC…", OpenDbc),
+            MenuItem::action("Add DBC…", OpenDbc),
             MenuItem::action("Open Rules…", OpenRules),
             MenuItem::separator(),
             MenuItem::action("Start/Stop Log", ToggleLog),

@@ -16,7 +16,7 @@ use crossbeam_channel::{Receiver, Sender, bounded, never, select, unbounded};
 use embedded_can::Id;
 
 use super::channel::{self, Outgoing, PING_EVERY, SILENCE};
-use super::wire::{self, CAP_FLASH, MAX_MESSAGE, MIN_MESSAGE, Reply, Request};
+use super::wire::{self, CAP_FLASH, CAP_RULES, MAX_MESSAGE, MIN_MESSAGE, Reply, Request};
 use super::{servers, short};
 use crate::bus::command::Command;
 use crate::bus::event::{Event, Stats};
@@ -31,6 +31,9 @@ const CONNECT_TIME: Duration = Duration::from_secs(5);
 const CLOSE_TIME: Duration = Duration::from_secs(2);
 /// Firmware bytes per record, where the server's buffer allows.
 const FLASH_CHUNK: usize = 4096;
+/// A rules record without its text: the length and type, the bench, the flag
+/// and the longest name.
+const RULES_HEAD: usize = 3 + 8 + 1 + 256;
 
 /// Why [`run`] ended.
 pub(crate) enum Exit {
@@ -462,7 +465,10 @@ impl Remote<'_> {
                 period,
             } => self.set_cyclic(key, id, data, period),
             Command::ClearCyclic(key) => match self.cyclic.remove(&key) {
-                Some(s) => self.send(&Request::ClearCyclic(s.slot)),
+                Some(s) => self.send(&Request::ClearCyclic {
+                    slot: s.slot,
+                    name: key,
+                }),
                 None => Ok(()),
             },
             Command::ClearAllCyclic => {
@@ -481,6 +487,22 @@ impl Remote<'_> {
             }
             Command::Flash { firmware, options } => self.flash(&firmware, *options),
             Command::CancelFlash => self.send(&Request::CancelFlash),
+            Command::Forward(frame) => self.send(&Request::Forward(frame)),
+            Command::Value {
+                message,
+                signal,
+                value,
+            } if self.runs_rules() => self.send(&Request::Value {
+                message,
+                signal,
+                value,
+            }),
+            Command::Rules {
+                bench,
+                channel,
+                doc,
+            } if self.runs_rules() => self.rules(bench, &channel, doc.as_bytes()),
+            Command::Value { .. } | Command::Rules { .. } => Ok(()),
             // Between a server and its own bus thread.
             Command::Key(_) | Command::Trace(_) => Ok(()),
             Command::Connect(_) | Command::Disconnect | Command::Shutdown => {
@@ -504,7 +526,7 @@ impl Remote<'_> {
             return Ok(());
         }
         let free = (0..=u16::MAX).find(|n| self.cyclic.values().all(|s| s.slot != *n));
-        let entry = self.cyclic.entry(key).or_insert(Slot {
+        let entry = self.cyclic.entry(key.clone()).or_insert(Slot {
             slot: free.unwrap_or(u16::MAX),
             id,
             data,
@@ -513,8 +535,27 @@ impl Remote<'_> {
             count: 0,
         });
         (entry.id, entry.data, entry.period) = (id, data, period);
-        let request = entry.request();
+        let request = entry.request(&key);
         self.send(&request)
+    }
+
+    fn runs_rules(&self) -> bool {
+        self.link.as_ref().is_some_and(|l| l.caps & CAP_RULES != 0)
+    }
+
+    fn rules(&mut self, bench: u64, channel: &str, doc: &[u8]) -> Result<(), String> {
+        let max = self.link.as_ref().map_or(MIN_MESSAGE, |l| l.max_message);
+        // Never empty, so there is always a last piece.
+        let mut pieces = doc.chunks((max - RULES_HEAD).min(FLASH_CHUNK)).peekable();
+        while let Some(piece) = pieces.next() {
+            self.send(&Request::Rules {
+                bench,
+                last: pieces.peek().is_none(),
+                channel: channel.to_string(),
+                text: piece.to_vec(),
+            })?;
+        }
+        Ok(())
     }
 
     fn flash(&mut self, fw: &flash::Firmware, options: flash::Options) -> Result<(), String> {
@@ -610,6 +651,43 @@ impl Remote<'_> {
                 };
                 self.send(&Request::Key(key))?;
             }
+            Reply::Sent { at, frame } => {
+                let at = self.clock.local(at, now);
+                self.emit(Event::Sent(frame, at));
+            }
+            Reply::Value {
+                message,
+                signal,
+                value,
+            } => self.emit(Event::Value {
+                message,
+                signal,
+                value,
+            }),
+            Reply::Cyclic { slot, name, armed } => {
+                match armed {
+                    // Kept like our own, so it survives a reconnect too.
+                    Some((id, data, period)) => {
+                        let s = self.cyclic.entry(name.clone()).or_insert(Slot {
+                            slot,
+                            id,
+                            data,
+                            period,
+                            before: 0,
+                            count: 0,
+                        });
+                        (s.slot, s.id, s.data, s.period) = (slot, id, data, period);
+                    }
+                    None => {
+                        self.cyclic.remove(&name);
+                    }
+                }
+                self.emit(Event::Cyclic {
+                    message: name,
+                    armed,
+                });
+            }
+            Reply::Fired { rule, count } => self.emit(Event::Fired { rule, count }),
             Reply::Ping | Reply::Hello { .. } | Reply::Interface(_) | Reply::ScanDone => {}
         }
         Ok(())
@@ -624,11 +702,12 @@ impl Remote<'_> {
             spec: self.spec.clone(),
             who: format!("{who} on {name}"),
             resumed,
+            rules: self.runs_rules(),
         });
         if adapter_back {
             return Ok(()); // the server kept everything
         }
-        let mut arm: Vec<Request> = self.cyclic.values().map(Slot::request).collect();
+        let mut arm: Vec<Request> = self.cyclic.iter().map(|(k, s)| s.request(k)).collect();
         if self.log.active() {
             arm.push(Request::Trace(true));
         }
@@ -644,9 +723,10 @@ impl Remote<'_> {
 }
 
 impl Slot {
-    fn request(&self) -> Request {
+    fn request(&self, name: &str) -> Request {
         Request::SetCyclic {
             slot: self.slot,
+            name: name.to_string(),
             period: self.period,
             id: self.id,
             data: self.data,

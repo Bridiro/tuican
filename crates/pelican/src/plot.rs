@@ -39,10 +39,12 @@ const ENTRY_H: f32 = 28.;
 #[derive(Clone)]
 enum Entry {
     Message {
+        channel: u32,
         name: String,
         id: String,
     },
     Signal {
+        channel: u32,
         message: String,
         signal: String,
         unit: String,
@@ -56,15 +58,20 @@ struct Line {
     value: Option<f64>,
     /// (seconds before `now`, value), oldest first.
     points: Vec<(f32, f64)>,
-    message: String,
-    signal: String,
+    key: Key,
 }
+
+/// A plotted signal: channel, message, signal.
+type Key = (u32, String, String);
 
 pub struct PlotView {
     bench: Entity<Bench>,
     focus: FocusHandle,
     search: Entity<InputState>,
     entries: Rc<Vec<Entry>>,
+    /// Which colour each plotted signal has. It keeps it while others come and
+    /// go.
+    colors: Vec<Option<Key>>,
     /// Set while paused: the instant the charts are frozen at.
     paused: Option<Instant>,
     /// Where the pointer is across the charts, 0 (oldest) to 1 (now).
@@ -99,6 +106,7 @@ impl PlotView {
             focus: cx.focus_handle(),
             search,
             entries: Rc::default(),
+            colors: Vec::new(),
             paused: None,
             hover: None,
             area: Rc::new(Cell::new(Bounds::default())),
@@ -114,27 +122,31 @@ impl PlotView {
 
     fn rebuild_entries(&mut self, cx: &mut Context<Self>) {
         let needle = self.search.read(cx).value().trim().to_lowercase();
-        let db = &self.bench.read(cx).session.db;
+        let bench = self.bench.read(cx);
         let mut out = Vec::new();
-        for m in &db.messages {
-            let all = needle.is_empty() || m.name.to_lowercase().contains(&needle);
-            let signals: Vec<_> = m
-                .signals
-                .iter()
-                .filter(|s| all || s.name.to_lowercase().contains(&needle))
-                .collect();
-            if signals.is_empty() {
-                continue;
+        for c in &bench.channels {
+            for m in &c.session.db.messages {
+                let all = needle.is_empty() || m.name.to_lowercase().contains(&needle);
+                let signals: Vec<_> = m
+                    .signals
+                    .iter()
+                    .filter(|s| all || s.name.to_lowercase().contains(&needle))
+                    .collect();
+                if signals.is_empty() {
+                    continue;
+                }
+                out.push(Entry::Message {
+                    channel: c.id,
+                    name: m.name.clone(),
+                    id: toucanet::canid::display(m.id),
+                });
+                out.extend(signals.into_iter().map(|s| Entry::Signal {
+                    channel: c.id,
+                    message: m.name.clone(),
+                    signal: s.name.clone(),
+                    unit: s.unit.clone(),
+                }));
             }
-            out.push(Entry::Message {
-                name: m.name.clone(),
-                id: toucanet::canid::display(m.id),
-            });
-            out.extend(signals.into_iter().map(|s| Entry::Signal {
-                message: m.name.clone(),
-                signal: s.name.clone(),
-                unit: s.unit.clone(),
-            }));
         }
         self.entries = Rc::new(out);
         cx.notify();
@@ -142,7 +154,9 @@ impl PlotView {
 
     fn zoom(&mut self, step: i32, cx: &mut Context<Self>) {
         self.bench.update(cx, |b, cx| {
-            b.session.plot.zoom(step);
+            for c in &mut b.channels {
+                c.session.plot.zoom(step);
+            }
             cx.notify();
         });
         cx.notify();
@@ -156,11 +170,43 @@ impl PlotView {
         cx.notify();
     }
 
-    fn toggle(&mut self, message: &str, signal: &str, unit: &str, cx: &mut Context<Self>) {
+    fn toggle(&mut self, (channel, message, signal): &Key, unit: &str, cx: &mut Context<Self>) {
         self.bench.update(cx, |b, cx| {
-            b.session.plot.toggle(message, signal, unit);
+            if let Some(c) = b.channel_mut(*channel) {
+                c.session.plot.toggle(message, signal, unit);
+            }
             cx.notify();
         });
+    }
+
+    /// Give new signals a free colour and take back those of removed ones.
+    fn assign_colors(&mut self, cx: &App) {
+        let plotted: Vec<Key> = self
+            .bench
+            .read(cx)
+            .channels
+            .iter()
+            .flat_map(|c| {
+                let series = c.session.plot.series.iter();
+                series.map(|s| (c.id, s.message.clone(), s.signal.clone()))
+            })
+            .collect();
+        for slot in &mut self.colors {
+            slot.take_if(|k| !plotted.contains(k));
+        }
+        for key in plotted {
+            if self.color(&key).is_none() {
+                match self.colors.iter_mut().find(|c| c.is_none()) {
+                    Some(free) => *free = Some(key),
+                    None => self.colors.push(Some(key)),
+                }
+            }
+        }
+    }
+
+    fn color(&self, key: &Key) -> Option<Hsla> {
+        let at = self.colors.iter().position(|c| c.as_ref() == Some(key))?;
+        Some(theme::series(at))
     }
 
     fn on_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -175,11 +221,17 @@ impl PlotView {
 
     /// Lines grouped by unit, in the order units first appear.
     fn groups(&self, now: Instant, window: Duration, cx: &App) -> Vec<(String, Vec<Line>)> {
-        let plot = &self.bench.read(cx).session.plot;
+        let bench = self.bench.read(cx);
+        let several = bench.several();
         let span = window.as_secs_f32();
         let at = self.hover.map(|x| (1.0 - x) * span);
         let mut groups: Vec<(String, Vec<Line>)> = Vec::new();
-        for (i, s) in plot.series.iter().enumerate() {
+        let series = bench
+            .channels
+            .iter()
+            .flat_map(|c| c.session.plot.series.iter().map(move |s| (c, s)));
+        for (c, s) in series {
+            let key = (c.id, s.message.clone(), s.signal.clone());
             let visible: Vec<(f32, f64)> = s
                 .points
                 .iter()
@@ -197,12 +249,15 @@ impl PlotView {
             };
             let stride = visible.len().div_ceil(MAX_DRAWN).max(1);
             let line = Line {
-                label: format!("{}.{}", s.message, s.signal),
-                color: theme::series(i),
+                label: if several {
+                    format!("{} {}.{}", c.cfg.name, s.message, s.signal)
+                } else {
+                    format!("{}.{}", s.message, s.signal)
+                },
+                color: self.color(&key).unwrap_or_default(),
                 value,
                 points: visible.into_iter().step_by(stride).collect(),
-                message: s.message.clone(),
-                signal: s.signal.clone(),
+                key,
             };
             match groups.iter_mut().find(|(u, _)| *u == s.unit) {
                 Some((_, lines)) => lines.push(line),
@@ -223,17 +278,12 @@ impl PlotView {
         let p = pal(cx);
         let mono = cx.theme().mono_font_family.clone();
         let entries = self.entries.clone();
-        let s = &self.bench.read(cx).session;
-        let plotted: Vec<(String, String)> = s
-            .plot
-            .series
-            .iter()
-            .map(|x| (x.message.clone(), x.signal.clone()))
-            .collect();
+        let bench = self.bench.read(cx);
+        let several = bench.several();
         range
             .filter_map(|ix| {
                 let el = match entries.get(ix)? {
-                    Entry::Message { name, id } => div()
+                    Entry::Message { channel, name, id } => div()
                         .id(("entry", ix))
                         .h(px(ENTRY_H))
                         .flex()
@@ -241,6 +291,10 @@ impl PlotView {
                         .gap_2()
                         .px_3()
                         .pb_1()
+                        .children(bench.channel(*channel).filter(|_| several).map(|c| {
+                            // Sits on the text's line, which hugs the bottom.
+                            div().pb(px(4.)).child(ui::dot(c.color()).size(px(7.)))
+                        }))
                         .child(
                             div()
                                 .flex_1()
@@ -260,18 +314,19 @@ impl PlotView {
                         )
                         .into_any_element(),
                     Entry::Signal {
+                        channel,
                         message,
                         signal,
                         unit,
                     } => {
-                        let at = plotted
-                            .iter()
-                            .position(|(m, sg)| m == message && sg == signal);
-                        let value =
-                            s.rx.signal(message, signal)
-                                .map(toucanet::trim)
-                                .unwrap_or_else(|| "—".into());
-                        let (m, sg, u) = (message.clone(), signal.clone(), unit.clone());
+                        let key = (*channel, message.clone(), signal.clone());
+                        let color = self.color(&key);
+                        let value = bench
+                            .channel(*channel)
+                            .and_then(|c| c.session.rx.signal(message, signal))
+                            .map(toucanet::trim)
+                            .unwrap_or_else(|| "—".into());
+                        let unit_owned = unit.clone();
                         div()
                             .id(("entry", ix))
                             .h(px(ENTRY_H))
@@ -282,15 +337,15 @@ impl PlotView {
                             .px_2()
                             .rounded(px(6.))
                             .cursor_pointer()
-                            .when(at.is_some(), |d| d.bg(p.p3))
-                            .when(at.is_none(), |d| d.hover(|d| d.bg(p.p2)))
+                            .when(color.is_some(), |d| d.bg(p.p3))
+                            .when(color.is_none(), |d| d.hover(|d| d.bg(p.p2)))
                             .child(
                                 div()
                                     .size(px(10.))
                                     .flex_none()
                                     .rounded(px(3.))
-                                    .when_some(at, |d, i| d.bg(theme::series(i)))
-                                    .when(at.is_none(), |d| d.border_1().border_color(p.line2)),
+                                    .when_some(color, |d, c| d.bg(c))
+                                    .when(color.is_none(), |d| d.border_1().border_color(p.line2)),
                             )
                             .child(
                                 div()
@@ -308,7 +363,9 @@ impl PlotView {
                                     .child(format!("{value} {unit}")),
                             )
                             .on_click(
-                                cx.listener(move |this, _, _, cx| this.toggle(&m, &sg, &u, cx)),
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toggle(&key, &unit_owned, cx)
+                                }),
                             )
                             .into_any_element()
                     }
@@ -321,7 +378,7 @@ impl PlotView {
     fn chooser(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let empty = self.entries.is_empty();
-        let no_db = self.bench.read(cx).session.db.messages.is_empty();
+        let no_db = self.entries.is_empty() && self.search.read(cx).value().is_empty();
         div()
             .flex_none()
             .w(px(LIST_W))
@@ -414,7 +471,7 @@ impl PlotView {
                 .items_center()
                 .gap_2()
                 .children(lines.iter().enumerate().map(|(i, l)| {
-                    let (m, s) = (l.message.clone(), l.signal.clone());
+                    let key = l.key.clone();
                     div()
                         .flex()
                         .items_center()
@@ -444,7 +501,7 @@ impl PlotView {
                                 .icon(IconName::X)
                                 .tooltip("Stop plotting")
                                 .on_click(
-                                    cx.listener(move |this, _, _, cx| this.toggle(&m, &s, "", cx)),
+                                    cx.listener(move |this, _, _, cx| this.toggle(&key, "", cx)),
                                 ),
                         )
                 }));
@@ -596,7 +653,11 @@ impl PlotView {
     fn bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let paused = self.paused.is_some();
-        let secs = self.bench.read(cx).session.plot.window().as_secs();
+        let secs = self.bench.read(cx).channels[0]
+            .session
+            .plot
+            .window()
+            .as_secs();
         let at = OFFERED.iter().position(|w| *w == secs);
         div()
             .flex_none()
@@ -615,7 +676,9 @@ impl PlotView {
                     .children(OFFERED.iter().map(|w| Tab::new().label(format!("{w} s"))))
                     .on_click(cx.listener(|this, ix: &usize, _, cx| {
                         this.bench.update(cx, |b, cx| {
-                            b.session.plot.set_window(OFFERED[*ix]);
+                            for c in &mut b.channels {
+                                c.session.plot.set_window(OFFERED[*ix]);
+                            }
                             cx.notify();
                         });
                         cx.notify();
@@ -642,7 +705,9 @@ impl PlotView {
                     .tooltip("Stop plotting every signal")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.bench.update(cx, |b, cx| {
-                            b.session.plot.series.clear();
+                            for c in &mut b.channels {
+                                c.session.plot.series.clear();
+                            }
                             cx.notify();
                         });
                     })),
@@ -724,9 +789,10 @@ impl Focusable for PlotView {
 
 impl Render for PlotView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.assign_colors(cx);
         let p = pal(cx);
         let now = self.paused.unwrap_or_else(Instant::now);
-        let window = self.bench.read(cx).session.plot.window();
+        let window = self.bench.read(cx).channels[0].session.plot.window();
         let span = window.as_secs_f32();
         let groups = self.groups(now, window, cx);
         let paused = self.paused.is_some();

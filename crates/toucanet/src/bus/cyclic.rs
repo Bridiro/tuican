@@ -21,15 +21,21 @@ pub struct Cyclic {
 }
 
 impl Cyclic {
+    /// Start a periodic send, or give a running one new bytes. One that keeps
+    /// its period keeps its beat too: edits go out with the next frame.
     pub fn set(&mut self, key: String, id: Id, data: Payload, period: Duration) {
-        let count = self.entries.get(&key).map_or(0, |e| e.count);
+        let old = self.entries.get(&key);
+        let count = old.map_or(0, |e| e.count);
+        let next = old
+            .filter(|e| e.period == period)
+            .map_or_else(Instant::now, |e| e.next);
         self.entries.insert(
             key,
             Entry {
                 id,
                 data,
                 period,
-                next: Instant::now(),
+                next,
                 count,
             },
         );

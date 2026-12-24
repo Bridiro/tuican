@@ -11,7 +11,7 @@ tuican has siblings in this repository, built on the same engine:
 | | crate | what it is |
 |---|---|---|
 | <img src="assets/logo.png" width="32" alt=""> | [`tuican`](crates/tuican) | this terminal bench |
-| <img src="assets/pelican.png" width="32" alt=""> | [`pelican`](crates/pelican) | the same bench as a desktop app, with plots and a graph editor for rules |
+| <img src="assets/pelican.png" width="32" alt=""> | [`pelican`](crates/pelican) | the same bench as a desktop app: several channels at once, plots, and a visual editor for rules |
 | <img src="assets/toucanet.png" width="32" alt=""> | [`toucanet`](crates/toucanet) | the engine both use: adapters, DBC, rules, logging, replay, OpenBLT flashing |
 | | [`telecan`](crates/telecan) | a server that lends a machine's adapters to tuican and pelican over the network, encrypted; made for a Raspberry Pi next to the board |
 
@@ -184,9 +184,26 @@ give a graph of reactions rather than a chain, and a cycle in that graph is
 detected and reported instead of spinning.
 
 Operators are `eq`, `ne`, `lt`, `le`, `gt`, `ge` and `changed`. Actions are
-`set`, `send`, `cyclic` and `stop`. Every message and signal name is checked
+`set`, `send`, `cyclic`, `stop` and `mirror`. Every message and signal name is checked
 against the loaded DBC when the file loads, and anything the DBC does not define
 is flagged in the rules panel rather than silently never matching.
+
+A rule can also start each time a message arrives, and what it sends can be
+taken from what it received, times a scale plus an offset:
+
+```toml
+[[rule]]
+name = "speed to the dash"
+on = [{ message = "MotorStatus" }]
+then = [
+  { action = "send", message = "DashSpeed", set = { speed = { message = "MotorStatus", signal = "speed", scale = 0.05 } } },
+]
+```
+
+[pelican](crates/pelican) opens several channels at once. There, `channel =
+"Dash"` beside any `message` says which network it is on, and `mirror` passes a
+message on to another one. tuican has one channel, so it flags rules that name
+another.
 
 Put the file next to your DBC as `tuican.rules.toml` and tuican finds it, or
 pass `--rules FILE`. `F6` shows the panel, `enter` toggles a rule, `F7` reloads
@@ -301,8 +318,9 @@ Run [telecan](crates/telecan) on the machine that has the adapter and choose
 `add a server…` in the interface picker, pasting the address telecan prints. The
 server is then listed with your own interfaces, and choosing it lists what it
 has. Everything works as with a local adapter, and periodic sends and flashing
-are timed over there, so the network does not disturb them. Rules run here, so
-they react a network round trip later. From the command line:
+are timed over there, so the network does not disturb them. In tuican, rules run
+here, so they react a network round trip later; pelican runs them at the server.
+From the command line:
 
 ```
 tuican --server telecan://KEY@pi.example.org       # the first time

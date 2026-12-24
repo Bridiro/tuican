@@ -17,15 +17,18 @@ it sees. So:
 - logs are written on your computer, sent and received frames alike;
 - if the network drops, the app reconnects and picks its periodic sends up again.
 
-DBCs and rules stay in the app. **Rules therefore react one network round trip
-later than they would locally**, and stop while the network is down.
+pelican can open several of the Pi's interfaces at once, and the rules between
+them run on the Pi: a frame mirrored from `can0` to `can1` never crosses the
+network. Only the messages the rules use are sent over, not your DBCs. A rule
+that also involves an interface on another machine runs in pelican, and tuican's
+always run in tuican; those react one network round trip later.
 
 ## Set up a Pi
 
 Any 64-bit Raspberry Pi OS since Bullseye, or any other Linux or macOS machine.
-Put the binary from the
-[releases page](https://github.com/Bridiro/tuican/releases) in
-`/usr/local/bin`, or build it on your computer:
+Get the binary from the
+[releases page](https://github.com/Bridiro/tuican/releases), or build it on your
+computer:
 
 ```
 cargo zigbuild -p telecan --release --target aarch64-unknown-linux-gnu.2.31 \
@@ -35,26 +38,31 @@ cargo zigbuild -p telecan --release --target aarch64-unknown-linux-gnu.2.31 \
 Try it from a terminal first:
 
 ```
-telecan
+./telecan
 ```
 
 It prints an address like `telecan://9f…64 hex digits…c2@192.168.1.20`. Paste
 that into the app:
 
-- **pelican**: the connection button at the top, then *Add server*;
+- **pelican**: *Channel* at the top, then *Add server*;
 - **tuican**: `F4`, then *add a server…*;
 - **command line**: `tuican --server telecan://…`, and afterwards just
   `tuican --server 192.168.1.20 --channel can0`. `tuican flash` takes both too.
 
 The app remembers the server and lists its interfaces with your own.
 
-To have it always running, use [telecan.service](telecan.service):
+To have it always running, stop it and let it install itself:
 
 ```
-sudo cp telecan.service /etc/systemd/system/
-sudo systemctl enable --now telecan
-sudo telecan key --key-file /var/lib/telecan/key      # its address
+sudo ./telecan install
 ```
+
+It copies itself to `/usr/local/bin`, starts in the background, starts again
+with the Pi, and prints its address (a new one: the service has a key of its
+own). It takes the same options, `sudo telecan install --name "engine bay"`, and
+running it again changes them or updates the program. `sudo telecan key` shows
+the address later, and `sudo telecan uninstall` removes the service but keeps
+its key.
 
 SocketCAN interfaces (CAN hats) have to be up, as for local use:
 `sudo ip link set can0 up type can bitrate 500000`. USB adapters that the kernel
@@ -69,17 +77,17 @@ no open port.
 
 The connection is encrypted, and both ends have to prove they know the key
 before anything else happens. **Whoever has the address can drive the bus**, so
-treat it like a password. `telecan key --new` makes a new one; restart telecan
-and add the server again.
+treat it like a password. `sudo telecan key --new` makes a new one; restart
+the service (`sudo systemctl restart telecan`) and add the server again.
 
 ## What to know
 
-- **A lost client stops everything.** Periodic sends stop and the adapter goes
-  off the bus as soon as the client disconnects, or after 5 seconds of silence
+- **A lost client stops everything.** Periodic sends and rules stop and the
+  adapter goes off the bus as soon as the client disconnects, or after 5 seconds of silence
   if the network just died. A flash that is running is cancelled; the board
   stays in its bootloader and can be flashed again.
-- Every connection is a separate session, as if each were a separate app on the
-  Pi. Two people can use two adapters, or one SocketCAN interface together.
+- Every open interface is a connection of its own, as if each were a separate
+  app on the Pi; only the rules of one pelican join them. Two people can use two adapters, or one SocketCAN interface together.
 - If the network is too slow for a busy bus, received frames are dropped, and
   the app says how many. Sending is not affected.
 - It logs to standard error; `journalctl -u telecan` under systemd. The key is

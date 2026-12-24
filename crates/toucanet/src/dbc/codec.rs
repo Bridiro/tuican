@@ -141,6 +141,13 @@ pub fn decode_message(msg: &MessageDef, data: &[u8]) -> Vec<Decoded> {
         .collect()
 }
 
+/// Overwrite one signal in a payload, leaving every other bit alone. The value
+/// must be one the signal can hold.
+pub fn patch(sig: &SignalDef, data: &mut [u8], value: f64) {
+    let raw = ((value - sig.offset) / sig.factor).round() as i64;
+    insert(data, sig.start, sig.len, sig.big_endian, raw as u64);
+}
+
 /// Build the payload for a message from physical signal values.
 pub fn encode(msg: &MessageDef, values: &HashMap<String, f64>) -> Result<Vec<u8>, CodecError> {
     let mut data = vec![0u8; msg.len];
@@ -164,8 +171,7 @@ pub fn encode(msg: &MessageDef, values: &HashMap<String, f64>) -> Result<Vec<u8>
                 hi,
             });
         }
-        let raw = ((value - sig.offset) / sig.factor).round() as i64;
-        insert(&mut data, sig.start, sig.len, sig.big_endian, raw as u64);
+        patch(sig, &mut data, value);
     }
     Ok(data)
 }

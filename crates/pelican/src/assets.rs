@@ -14,12 +14,14 @@ gpui_kit_assets::icon_assets!(
         ChartSpline,
         Circle,
         CircleQuestionMark,
+        Copy,
         Keyboard,
         Plug,
         Repeat,
         Send,
         SendHorizontal,
         Server,
+        Trash,
         Usb,
         Workflow,
         X,
@@ -63,6 +65,9 @@ mod tests {
             IconName::Search,
             IconName::ChevronDown,
             IconName::FileText,
+            IconName::Copy,
+            IconName::Trash,
+            IconName::Workflow,
         ] {
             let path = name.path();
             assert!(Assets.load(&path).unwrap().is_some(), "{path} missing");

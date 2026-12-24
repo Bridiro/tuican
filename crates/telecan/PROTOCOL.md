@@ -78,8 +78,9 @@ A **frame** is
 | len | u8 | 0 to 64 |
 | data | len bytes | |
 
-In frames from the client the flags are 0. The length decides: up to 8 bytes is
-a classic frame, more is CAN FD with bit rate switching.
+In frames from the client the flags are usually 0, and the length decides: up to
+8 bytes is a classic frame, more is CAN FD with bit rate switching. A `SEND` with
+other flags is a frame passed on from another bus, to be sent as just that kind.
 
 ## Keeping the connection
 
@@ -101,14 +102,16 @@ interface again and re-arms the periodic sends.
 | 03 | OPEN | bitrate u32, data_bitrate u32, interface str |
 | 04 | CLOSE | |
 | 05 | SEND | frame |
-| 06 | CYCLIC_SET | slot u16, period_us u32, frame |
-| 07 | CYCLIC_CLEAR | slot u16 |
+| 06 | CYCLIC_SET | slot u16, period_us u32, frame, name str (optional) |
+| 07 | CYCLIC_CLEAR | slot u16, name str (optional) |
 | 08 | CYCLIC_CLEAR_ALL | |
 | 09 | TRACE | on u8 |
 | 0A | FLASH_DATA | address u32, bytes to the end |
 | 0B | FLASH | see [Flashing](#flashing) |
 | 0C | FLASH_CANCEL | |
 | 0D | FLASH_KEY | ok u8, then the key to the end, or str why not |
+| 0E | VALUE | value f64, message str, signal str |
+| 0F | RULES | bench u64, last u8, channel str, text to the end |
 
 - **HELLO** comes first and alone. If the versions differ, the server still
   sends its own hello, so the client can say what is wrong, and hangs up.
@@ -117,9 +120,13 @@ interface again and re-arms the periodic sends.
   and clears the periodic sends.
 - **CYCLIC_SET** starts sending at once and then every period. The client picks
   the slot numbers; setting a slot again replaces its frame and period and keeps
-  its count. A server may round very short periods up.
+  its count. A server may round very short periods up. The name is the message's,
+  and only matters to a server that runs rules: it lets a rule stop or replace
+  what the client started, and the other way round.
 - **TRACE** asks for the frames that `RX` leaves out, so the client can write a
   complete log.
+- **VALUE** and **RULES** are for servers with capability bit 1; see
+  [Rules](#rules).
 
 ## Server to client
 
@@ -140,9 +147,14 @@ interface again and re-arms the periodic sends.
 | 8C | FLASH_PROGRESS | phase u8, done u64, total u64 |
 | 8D | FLASH_DONE | ok u8, then if 0, reason str |
 | 8E | FLASH_SEED | resource u8, seed to the end |
+| 8F | SENT | time_us u64, frame |
+| 90 | VALUE | value f64, message str, signal str |
+| 91 | CYCLIC | slot u16, name str, then period_us u32, frame; nothing more if it stopped |
+| 92 | FIRED | rule u16, count u64 |
 
 - **HELLO**: `max_cyclic` is how many periodic sends it can hold. Capability
-  bit 0 means it can flash boards; the other bits are 0.
+  bit 0 means it can flash boards, bit 1 that it can run rules; the other bits
+  are 0.
 - **INTERFACE** flags: 1 = needs a bit rate, 2 = may do CAN FD. The id must
   name the same interface after a reboot or a replug. The label and detail are
   for people.
@@ -179,6 +191,41 @@ If the bootloader is locked, the server sends `FLASH_SEED` and the client
 answers with `FLASH_KEY` within 10 seconds, computed by the library on the
 user's machine. The server never sees the algorithm.
 
+## Rules
+
+Only for servers with capability bit 1. A client opens one connection per
+interface; rules may act across all of them, so the server has to know which
+connections belong together. The client picks a random `bench` number when it
+starts and sends it, with the same rules, on each connection. `channel` is what
+the rules call the interface open there.
+
+The text is UTF-8 TOML, cut into `RULES` records of any size; the one with `last`
+set completes it. It replaces the rules the bench had, and an empty set stops
+them. It holds:
+
+- `rev`, a number that grows with every change. The connections race, so a server
+  ignores a set with a lower `rev` than the one it runs;
+- `ids`, the number of each rule, used in `FIRED`;
+- `[[network]]` for each channel, in order: its `name` and the messages the rules
+  use, each with `name`, `id` (bit 31 = extended), `len`, `signals` and the
+  `values` it is set to;
+- `[[rule]]`, exactly as in a
+  [rules file](../../examples/demo.rules.toml), with every channel named.
+
+A signal in there has `name`, `start`, `len`, `big_endian`, `signed`, `factor`,
+`offset` and the rest of
+[`SignalDef`](../toucanet/src/dbc/mod.rs).
+
+After that, the client sends `VALUE` when the user sets a signal of a message the
+client sends, so rules send it as last set, and the server says what the rules
+did: `SENT` for each frame, `VALUE` when a rule set a signal, `CYCLIC` when one
+started, re-timed or stopped a periodic send, and `FIRED` with the count so far,
+a few times a second at most and on any of the bench's connections. Slots for
+periodic sends a rule starts count from 0x8000, so they do not meet the client's.
+
+Rules end with the last connection of their bench, like everything else a client
+started.
+
 ## Smallest useful server
 
 A device with one CAN controller needs the handshake, `HELLO`, `PING`, `SCAN`
@@ -197,4 +244,5 @@ Records as they go into the plaintext, in hex. A test in
 | OPEN "can0" at 500 kbit/s | `0d 00 03 20 a1 07 00 00 00 00 00 04 63 61 6e 30` |
 | SEND 123#DEAD | `08 00 05 23 01 00 00 00 02 de ad` |
 | CYCLIC_SET slot 1, 10 ms, 18FF1234#01 | `0d 00 06 01 00 10 27 00 00 34 12 ff 98 00 01 01` |
+| VALUE signal "s" of "M" is 1 | `0c 00 0e 00 00 00 00 00 00 f0 3f 01 4d 01 73` |
 | RX at 1 s, 7FF#AA | `0f 00 88 40 42 0f 00 00 00 00 00 ff 07 00 00 00 01 aa` |

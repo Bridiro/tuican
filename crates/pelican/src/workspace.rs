@@ -1,5 +1,5 @@
-//! The window: a top bar (brand, connection, record, command search), a
-//! sidebar (pages, what we transmit, the open files), the page, and a status
+//! The window: a top bar (brand, channels, record, command search), a
+//! sidebar (pages, channels, what we transmit, rules), the page, and a status
 //! bar. Each page draws its own main area and right-hand column.
 
 use std::path::PathBuf;
@@ -19,15 +19,16 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 use toucanet::session::Link;
+use toucanet::transport::TransportSpec;
 
-use crate::bench::Bench;
+use crate::bench::{Bench, BenchEvent, Channel};
 use crate::connect::{ConnectView, Dismiss};
 use crate::flash::FlashView;
 use crate::palette::{self, Cmd};
 use crate::plot::PlotView;
-use crate::rules::RulesView;
+use crate::rules::{RulesView, ShowMessage};
 use crate::theme::{Pal, pal};
-use crate::traffic::TrafficView;
+use crate::traffic::{NewRule, TrafficView};
 use crate::ui;
 use crate::{
     BAR_H, Connect, Help, OpenDbc, OpenRules, Palette, SendSelected, ShowFlash, ShowPlot,
@@ -63,10 +64,9 @@ pub struct Workspace {
     rules: Entity<RulesView>,
     flash: Entity<FlashView>,
     connect: Entity<ConnectView>,
-    connect_open: bool,
+    /// The channel whose settings are open.
+    connect_open: Option<u32>,
     logo: Arc<Image>,
-    /// The last error shown as a toast, so each one shows once.
-    shown_error: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -79,19 +79,28 @@ impl Workspace {
         let flash = cx.new(|cx| FlashView::new(bench.clone(), window, cx));
         let connect = cx.new(|cx| ConnectView::new(bench.clone(), window, cx));
         let subs = vec![
-            cx.observe_in(&bench, window, |this, bench, window, cx| {
-                let error = bench.read(cx).session.last_error.clone();
-                if error != this.shown_error {
-                    if let Some(e) = &error {
-                        window.push_notification(Notification::error(e.clone()), cx);
-                    }
-                    this.shown_error = error;
+            cx.observe(&bench, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&bench, window, |_, _, ev: &BenchEvent, window, cx| {
+                if let BenchEvent::Failed(e) = ev {
+                    window.push_notification(Notification::error(e.clone()), cx);
                 }
-                cx.notify();
             }),
             cx.subscribe(&connect, |this, _, _: &Dismiss, cx| {
-                this.connect_open = false;
+                this.connect_open = None;
                 cx.notify();
+            }),
+            cx.subscribe_in(&rules, window, |this, _, ev: &ShowMessage, window, cx| {
+                let ShowMessage(channel, message) = ev;
+                if message.is_empty() {
+                    this.bench.update(cx, |b, _| b.shown = [*channel].into());
+                    this.show(Page::Traffic, window, cx);
+                } else {
+                    this.run(Cmd::Select(*channel, message.clone()), window, cx);
+                }
+            }),
+            cx.subscribe_in(&traffic, window, |this, _, ev: &NewRule, window, cx| {
+                let id = this.bench.update(cx, |b, cx| b.add_rule(ev.0.clone(), cx));
+                this.edit_rule(id, window, cx);
             }),
         ];
         let focus = cx.focus_handle();
@@ -105,9 +114,8 @@ impl Workspace {
             rules,
             flash,
             connect,
-            connect_open: false,
+            connect_open: None,
             logo: Arc::new(Image::from_bytes(ImageFormat::Png, LOGO.to_vec())),
-            shown_error: None,
             _subs: subs,
         }
     }
@@ -135,40 +143,64 @@ impl Workspace {
                 self.focus.focus(window, cx);
                 window.dispatch_action(action, cx);
             }
-            Cmd::Select(name) => {
+            Cmd::Select(channel, name) => {
                 self.show(Page::Traffic, window, cx);
                 self.traffic
-                    .update(cx, |t, cx| t.select_name(&name, window, cx));
+                    .update(cx, |t, cx| t.select_name(channel, &name, window, cx));
             }
-            Cmd::Transmit(name) => {
-                self.bench.update(cx, |b, cx| b.add_transmit(&name, cx));
-                self.run(Cmd::Select(name), window, cx);
+            Cmd::Transmit(channel, name) => {
+                self.bench
+                    .update(cx, |b, cx| b.add_transmit(channel, &name, cx));
+                self.run(Cmd::Select(channel, name), window, cx);
             }
-            Cmd::SendOnce(name) => self.bench.update(cx, |b, cx| b.send_once(&name, cx)),
-            Cmd::StopCyclic(name) => self.bench.update(cx, |b, cx| {
-                b.session.stop_cyclic(&name);
-                cx.notify();
+            Cmd::SendOnce(channel, name) => self.on_channel(channel, cx, |c| c.send_once(&name)),
+            Cmd::StopCyclic(channel, name) => self.on_channel(channel, cx, |c| {
+                c.session.stop_cyclic(&name);
             }),
             Cmd::Plot {
+                channel,
                 message,
                 signal,
                 unit,
-            } => self.bench.update(cx, |b, cx| {
-                b.session.plot.toggle(&message, &signal, &unit);
-                cx.notify();
+            } => self.on_channel(channel, cx, |c| {
+                c.session.plot.toggle(&message, &signal, &unit);
             }),
-            Cmd::ToggleRule(i) => self.bench.update(cx, |b, cx| {
-                b.session.toggle_rule(i);
-                cx.notify();
+            Cmd::ToggleRule(id) => self.bench.update(cx, |b, cx| {
+                b.edit_rule(id, |r| r.enabled = !r.enabled, cx);
             }),
+            Cmd::EditRule(id) => self.edit_rule(id, window, cx),
+            Cmd::AddChannel => self.add_channel(window, cx),
+            Cmd::Channel(id) => self.open_channel(id, window, cx),
+            Cmd::AddDbc(id) => self.add_dbc(id, window, cx),
         }
     }
 
-    fn open_dbc(&mut self, _: &OpenDbc, window: &mut Window, cx: &mut Context<Self>) {
-        let bench = self.bench.clone();
-        pick_file(window, cx, "Open DBC", move |path, cx| {
-            bench.update(cx, |b, cx| b.load_dbc(&path, cx));
+    fn on_channel(&self, id: u32, cx: &mut Context<Self>, act: impl FnOnce(&mut Channel)) {
+        self.bench.update(cx, |b, cx| {
+            b.channel_mut(id).map(act);
+            cx.notify();
         });
+    }
+
+    fn edit_rule(&mut self, id: u16, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(Page::Rules, window, cx);
+        self.rules.update(cx, |r, cx| r.select(id, window, cx));
+    }
+
+    fn add_dbc(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let bench = self.bench.clone();
+        pick_file(window, cx, "Add a DBC", move |path, cx| {
+            bench.update(cx, |b, cx| b.add_dbc(id, &path, cx));
+        });
+    }
+
+    fn open_dbc(&mut self, _: &OpenDbc, window: &mut Window, cx: &mut Context<Self>) {
+        let bench = self.bench.read(cx);
+        if bench.several() {
+            palette::open(cx.entity(), "Add a DBC to ", window, cx);
+        } else {
+            self.add_dbc(bench.channels[0].id, window, cx);
+        }
     }
 
     fn open_rules(&mut self, _: &OpenRules, window: &mut Window, cx: &mut Context<Self>) {
@@ -178,16 +210,23 @@ impl Workspace {
         });
     }
 
-    fn open_connect(&mut self, _: &Connect, _: &mut Window, cx: &mut Context<Self>) {
-        self.set_connect_open(true, cx);
+    /// The settings of the channel in view, or of the first one.
+    fn open_connect(&mut self, _: &Connect, window: &mut Window, cx: &mut Context<Self>) {
+        let b = self.bench.read(cx);
+        let c = b.channels.iter().find(|c| b.shown.contains(&c.id));
+        let id = c.unwrap_or(&b.channels[0]).id;
+        self.open_channel(id, window, cx);
     }
 
-    fn set_connect_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        if open && !self.connect_open {
-            self.connect.update(cx, |c, cx| c.rescan(cx));
-        }
-        self.connect_open = open;
+    fn open_channel(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.connect.update(cx, |c, cx| c.show(id, window, cx));
+        self.connect_open = Some(id);
         cx.notify();
+    }
+
+    fn add_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.bench.update(cx, |b, cx| b.add_channel(cx));
+        self.open_channel(id, window, cx);
     }
 
     fn toggle_log(&mut self, _: &ToggleLog, _: &mut Window, cx: &mut Context<Self>) {
@@ -217,8 +256,7 @@ impl Workspace {
         let p = pal(cx);
         let narrow = ui::narrow(window);
         let bench = self.bench.read(cx);
-        let s = &bench.session;
-        let logging = s.logging.is_some();
+        let logging = bench.logging();
         let elapsed = bench
             .log_started
             .map(|t| {
@@ -226,11 +264,6 @@ impl Workspace {
                 format!("{:02}:{:02}", secs / 60, secs % 60)
             })
             .unwrap_or_default();
-        let link = s.link;
-        let pill_text = link_text(bench);
-        let entity = cx.entity().downgrade();
-        let connect = self.connect.clone();
-
         let brand = div()
             .flex()
             .items_center()
@@ -245,38 +278,12 @@ impl Workspace {
                 )
             });
 
-        let pill = Popover::new("connection")
-            .anchor(Anchor::TopCenter)
-            .open(self.connect_open)
-            .on_open_change(move |open, _, cx| {
-                let open = *open;
-                entity
-                    .update(cx, |this, cx| this.set_connect_open(open, cx))
-                    .ok();
-            })
-            .trigger(
-                Button::new("link-pill")
-                    .ghost()
-                    .small()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(p.line2)
-                    .bg(p.p2)
-                    .px_3()
-                    .max_w(px(if narrow { 300. } else { 440. }))
-                    .tooltip("Adapter and bit rate (⇧⌘K)")
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(ui::dot(ui::link_color(link, &p)))
-                            .child(div().truncate().text_size(px(12.5)).child(pill_text))
-                            .child(ui::icon(IconName::ChevronDown, 13., p.dim)),
-                    ),
-            )
-            .content(move |_, _, _| connect.clone());
+        let chips: Vec<_> = bench
+            .channels
+            .iter()
+            .map(|c| self.chip(c, narrow, cx))
+            .collect();
+        let several = bench.several();
 
         let record = Button::new("record")
             .small()
@@ -331,11 +338,38 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .pr_3()
-                .child(div().flex_1().flex().child(brand))
-                .child(pill)
                 .child(
                     div()
-                        .flex_1()
+                        .flex_none()
+                        .when(!several, |d| d.flex_1())
+                        .flex()
+                        .child(brand),
+                )
+                .child(
+                    div()
+                        .id("channels")
+                        .min_w_0()
+                        .when(several, |d| d.flex_1().pl_5())
+                        .overflow_x_scroll()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .children(chips)
+                        .child(
+                            Button::new("add-channel")
+                                .small()
+                                .ghost()
+                                .icon(IconName::Plus)
+                                .when(!narrow && several, |b| b.label("Channel"))
+                                .tooltip("Add a channel: another adapter with its own DBC files")
+                                .on_click(cx.listener(|this, _, w, cx| this.add_channel(w, cx))),
+                        ),
+                )
+                .child(
+                    div()
+                        .when(!several, |d| d.flex_1())
+                        .flex_none()
+                        .pl_3()
                         .flex()
                         .items_center()
                         .justify_end()
@@ -354,28 +388,91 @@ impl Workspace {
         )
     }
 
+    /// A channel, with its settings under it: its name, or the whole
+    /// connection while it is the only one.
+    fn chip(&self, c: &Channel, narrow: bool, cx: &Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let id = c.id;
+        let several = self.bench.read(cx).several();
+        let text = if several {
+            c.cfg.name.clone()
+        } else {
+            link_text(c)
+        };
+        let entity = cx.entity().downgrade();
+        let connect = self.connect.clone();
+        Popover::new(("channel", id as usize))
+            .anchor(if several {
+                Anchor::TopLeft
+            } else {
+                Anchor::TopCenter
+            })
+            .open(self.connect_open == Some(id))
+            .on_open_change(move |open, window, cx| {
+                let open = *open;
+                entity
+                    .update(cx, |this, cx| {
+                        if open {
+                            this.open_channel(id, window, cx);
+                        } else if this.connect_open == Some(id) {
+                            this.connect_open = None;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+            })
+            .trigger(
+                Button::new(("chip", id as usize))
+                    .ghost()
+                    .small()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(p.line2)
+                    .bg(p.p2)
+                    .px_3()
+                    .max_w(px(match (several, narrow) {
+                        (true, _) => 170.,
+                        (false, true) => 300.,
+                        (false, false) => 440.,
+                    }))
+                    .tooltip(if several {
+                        link_text(c)
+                    } else {
+                        "Adapter, bit rate and DBC files (⇧⌘K)".into()
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(ui::chan_dot(c, cx))
+                            .child(div().truncate().text_size(px(12.5)).child(text))
+                            .child(ui::icon(IconName::ChevronDown, 13., p.dim)),
+                    ),
+            )
+            .content(move |_, _, _| connect.clone())
+    }
+
     // ---- sidebar ---------------------------------------------------------
 
     fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let narrow = ui::narrow(window);
-        let s = &self.bench.read(cx).session;
-        let fired = s
-            .rules
-            .rules
-            .iter()
-            .any(|r| r.last_fired.is_some_and(|t| t.elapsed() < FIRED_RECENTLY));
-        let flash_pct = s
-            .flash
-            .as_ref()
-            .filter(|f| f.result.is_none())
-            .and_then(|f| f.summary().1)
-            .map(|r| format!("{:.0}%", r * 100.0));
+        let bench = self.bench.read(cx);
+        let fired = bench.rules.iter().any(|r| {
+            r.rule
+                .last_fired
+                .is_some_and(|t| t.elapsed() < FIRED_RECENTLY)
+        });
+        let flash_pct = flashing(bench).map(|r| format!("{:.0}%", r * 100.0));
+        let plotted = bench.channels.iter().map(|c| c.session.plot.series.len());
+        let plotted: usize = plotted.sum();
         let count = |n: usize| (n > 0).then(|| n.to_string());
         let badges: [(Option<String>, bool); 4] = [
             (None, false),
-            (count(s.plot.series.len()), false),
-            (count(s.rules.rules.len()), fired),
+            (count(plotted), false),
+            (count(bench.rules.len()), fired),
             (flash_pct, false),
         ];
         let mono = cx.theme().mono_font_family.clone();
@@ -443,28 +540,33 @@ impl Workspace {
             .border_color(p.line)
             .child(nav)
             .when(!narrow, |d| {
-                d.child(self.transmit_list(&p, cx))
-                    .child(self.files(&p, cx))
+                d.child(self.channel_list(&p, cx))
+                    .child(self.transmit_list(&p, cx))
+                    .child(self.rules_file(&p, cx))
             })
     }
 
     fn transmit_list(&self, p: &Pal, cx: &mut Context<Self>) -> impl IntoElement {
         let bench = self.bench.read(cx);
-        let s = &bench.session;
-        let selected = self.traffic.read(cx).selected_tx().map(str::to_string);
+        let several = bench.several();
+        let selected = self.traffic.read(cx).selected_tx();
+        let selected = selected.map(|(c, n)| (c, n.to_string()));
         let mono = cx.theme().mono_font_family.clone();
         let rows: Vec<_> = bench
-            .transmit()
-            .into_iter()
+            .channels
+            .iter()
+            .filter(|c| bench.shows(c.id))
+            .flat_map(|c| c.transmit().into_iter().map(move |name| (c, name)))
             .enumerate()
-            .map(|(i, name)| {
+            .map(|(i, (c, name))| {
+                let (s, channel) = (&c.session, c.id);
                 let id = s
                     .message(&name)
                     .map(|m| toucanet::canid::display(m.id))
                     .unwrap_or_default();
                 let cyclic = s.cyclic.get(&name).map(|c| c.period.as_millis());
-                let count = bench.sent_count(&name);
-                let active = selected.as_deref() == Some(name.as_str());
+                let count = c.sent_count(&name);
+                let active = selected == Some((channel, name.clone()));
                 let line = match cyclic {
                     Some(ms) => format!("every {ms} ms · {} sent", ui::thousands(count)),
                     None if count > 0 => format!("not sending · {} sent", ui::thousands(count)),
@@ -486,6 +588,7 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .when(several, |d| d.child(ui::dot(c.color()).size(px(7.))))
                             .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                             .child(
                                 div()
@@ -506,12 +609,12 @@ impl Workspace {
                             .child(div().truncate().child(line)),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.run(Cmd::Select(name.clone()), window, cx)
+                        this.run(Cmd::Select(channel, name.clone()), window, cx)
                     }))
             })
             .collect();
         let empty = rows.is_empty();
-        let has_db = !s.db.messages.is_empty();
+        let has_db = bench.channels.iter().any(|c| !c.session.db.is_empty());
         div()
             .flex()
             .flex_col()
@@ -544,56 +647,114 @@ impl Workspace {
                         .child(if has_db {
                             "Nothing to send yet. Add a message with +."
                         } else {
-                            "Open a DBC to send its messages."
+                            "Add a DBC to send its messages."
                         }),
                 )
             })
             .children(rows)
     }
 
-    fn files(&self, p: &Pal, cx: &mut Context<Self>) -> impl IntoElement {
-        let s = &self.bench.read(cx).session;
-        let dbc = (!s.db.messages.is_empty())
-            .then(|| (s.db.label(), format!("{} msgs", s.db.messages.len())));
-        let rules = s
-            .rules
-            .path
-            .is_some()
-            .then(|| (s.rules.label(), format!("{} rules", s.rules.rules.len())));
-        let row = |id: &'static str,
-                   icon: IconName,
-                   file: Option<(String, String)>,
-                   none: &'static str,
-                   cx: &mut Context<Self>| {
-            let (name, detail) = file.unwrap_or((none.to_string(), String::new()));
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_2p5()
-                .py_1p5()
-                .rounded(px(7.))
-                .cursor_pointer()
-                .hover(|d| d.bg(p.p2))
-                .child(ui::icon(icon, 14., p.dim))
-                .child(div().flex_1().min_w_0().truncate().child(name))
-                .child(div().text_xs().text_color(p.dim).child(detail))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if id == "file-dbc" {
-                        this.open_dbc(&OpenDbc, window, cx)
-                    } else {
-                        this.open_rules(&OpenRules, window, cx)
-                    }
-                }))
-        };
+    /// Each network and the files describing it.
+    fn channel_list(&self, p: &Pal, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows: Vec<_> = self
+            .bench
+            .read(cx)
+            .channels
+            .iter()
+            .map(|c| {
+                let id = c.id;
+                let files: Vec<String> = c.cfg.dbc.iter().map(|f| ui::file_name(f)).collect();
+                let none = files.is_empty();
+                div()
+                    .id(("net", id as usize))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(p.p2))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::chan_dot(c, cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(c.cfg.name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pl_4()
+                            .text_xs()
+                            .truncate()
+                            .text_color(p.dim)
+                            .child(if none {
+                                "No DBC yet".to_string()
+                            } else {
+                                files.join(", ")
+                            }),
+                    )
+                    .on_click(cx.listener(move |this, _, w, cx| this.open_channel(id, w, cx)))
+            })
+            .collect();
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().px_2p5().child(ui::section("Files", cx)))
-            .child(row("file-dbc", IconName::FileText, dbc, "Open a DBC…", cx))
-            .child(row("file-rules", IconName::File, rules, "Open rules…", cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pl_2p5()
+                    .child(ui::section("Channels", cx))
+                    .child(
+                        Button::new("add-net")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Plus)
+                            .tooltip("Add a channel")
+                            .on_click(cx.listener(|this, _, w, cx| this.add_channel(w, cx))),
+                    ),
+            )
+            .children(rows)
+    }
+
+    fn rules_file(&self, p: &Pal, cx: &mut Context<Self>) -> impl IntoElement {
+        let bench = self.bench.read(cx);
+        let name = match &bench.rules_path {
+            Some(path) => ui::file_name(path),
+            None => "Open rules…".into(),
+        };
+        let detail = if bench.unsaved { "not saved" } else { "" };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().px_2p5().child(ui::section("Rules file", cx)))
+            .child(
+                div()
+                    .id("file-rules")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(p.p2))
+                    .child(ui::icon(IconName::File, 14., p.dim))
+                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .child(div().text_xs().text_color(p.amber).child(detail))
+                    .on_click(cx.listener(|this, _, w, cx| this.open_rules(&OpenRules, w, cx))),
+            )
     }
 
     // ---- status bar ------------------------------------------------------
@@ -602,18 +763,43 @@ impl Workspace {
         let p = pal(cx);
         let narrow = ui::narrow(window);
         let bench = self.bench.read(cx);
-        let s = &bench.session;
-        let load = bench.bus_load();
-        let load_text = load.map_or("—".into(), |l| format!("{:.0}%", l * 100.0));
-        let load = load.unwrap_or(0.0);
-        let errors = s.stats.tx_errors;
-        let armed = s.rules.rules.iter().filter(|r| r.enabled).count();
-        let fired: u64 = s.rules.rules.iter().map(|r| r.fired).sum();
-        let flashing = s
-            .flash
-            .as_ref()
-            .filter(|f| f.result.is_none())
-            .map(|f| f.summary().1.unwrap_or(0.0));
+        let several = bench.several();
+        let errors: u64 = bench
+            .channels
+            .iter()
+            .map(|c| c.session.stats.tx_errors)
+            .sum();
+        let armed = bench.rules.iter().filter(|r| r.rule.enabled).count();
+        let fired: u64 = bench.rules.iter().map(|r| r.rule.fired).sum();
+        let logged: u64 = bench.channels.iter().map(|c| c.session.stats.logged).sum();
+        let gauge = |c: &Channel| {
+            let load = c.bus_load();
+            let text = load.map_or("—".into(), |l| format!("{:.0}%", l * 100.0));
+            let load = load.unwrap_or(0.0);
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .when(!several, |d| d.child("load"))
+                .when(!several || !narrow, |d| {
+                    d.child(
+                        div()
+                            .w(px(if several { 28. } else { 46. }))
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(p.p3)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(if load > 0.7 { p.amber } else { p.accent })
+                                    .w(relative(load as f32)),
+                            ),
+                    )
+                })
+                .child(ui::num(text, 4))
+        };
         // label, number in a fixed slot, suffix
         let stat = |label: &'static str, value: String, chars: usize, suffix: &'static str| {
             div()
@@ -642,39 +828,40 @@ impl Workspace {
             .border_color(p.line)
             .text_size(px(11.5))
             .text_color(p.muted)
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(ui::dot(ui::link_color(s.link, &p)).size(px(7.)))
-                    .child(match s.link {
-                        Link::Up => "Connected",
-                        Link::Retrying => "Reconnecting",
-                        Link::Down => "Not connected",
-                    }),
-            )
-            .child(stat("rx", format!("{:.0}", bench.rates.0), 4, "/s"))
-            .child(stat("tx", format!("{:.0}", bench.rates.1), 4, "/s"))
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child("load")
-                    .child(
-                        div().w(px(46.)).h(px(4.)).rounded_full().bg(p.p3).child(
-                            div()
-                                .h_full()
-                                .rounded_full()
-                                .bg(if load > 0.7 { p.amber } else { p.accent })
-                                .w(relative(load as f32)),
-                        ),
-                    )
-                    .child(ui::num(load_text, 4)),
-            )
+            .when(!several, |d| {
+                let c = &bench.channels[0];
+                d.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(ui::chan_dot(c, cx).size(px(7.)))
+                        .child(match c.session.link {
+                            Link::Up => "Connected",
+                            Link::Retrying => "Reconnecting",
+                            Link::Down => "Not connected",
+                        }),
+                )
+                .child(stat("rx", format!("{:.0}", c.rates.0), 4, "/s"))
+                .child(stat("tx", format!("{:.0}", c.rates.1), 4, "/s"))
+                .child(gauge(c))
+            })
+            .when(several, |d| {
+                d.children(bench.channels.iter().map(|c| {
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(ui::chan_dot(c, cx).size(px(7.)))
+                        .when(!narrow, |d| {
+                            d.child(div().max_w(px(90.)).truncate().child(c.cfg.name.clone()))
+                        })
+                        .child(stat("", format!("{:.0}", c.rates.0 + c.rates.1), 4, "/s"))
+                        .child(gauge(c))
+                }))
+            })
             .child(
                 stat(
                     "",
@@ -690,7 +877,7 @@ impl Workspace {
                     .min_w_0()
                     .truncate()
                     .text_color(p.dim)
-                    .child(s.status.clone()),
+                    .child(bench.status.clone()),
             )
             .when(!narrow && armed > 0, |d| {
                 d.child(
@@ -699,25 +886,32 @@ impl Workspace {
                         .child(div().ml_1().child("fired")),
                 )
             })
-            .when_some(flashing, |d, r| {
+            .when_some(flashing(bench), |d, r| {
                 d.child(stat("Flashing", format!("{:.0}%", r * 100.0), 4, "").text_color(p.amber))
             })
-            .when(s.logging.is_some(), |d| {
-                d.child(
-                    stat("●", ui::thousands(s.stats.logged), 9, "frames logged").text_color(p.red),
-                )
+            .when(bench.logging(), |d| {
+                d.child(stat("●", ui::thousands(logged), 9, "frames logged").text_color(p.red))
             })
     }
 }
 
-/// What the connection pill says: adapter · bit rate · FD.
-fn link_text(bench: &Bench) -> String {
-    let s = &bench.session;
+/// How far a flash running on any channel is, 0..1.
+fn flashing(bench: &Bench) -> Option<f64> {
+    let run = bench.channels.iter().find_map(|c| {
+        let run = c.session.flash.as_ref()?;
+        run.result.is_none().then_some(run)
+    })?;
+    Some(run.summary().1.unwrap_or(0.0))
+}
+
+/// A channel's connection: adapter · bit rate · FD.
+fn link_text(c: &Channel) -> String {
+    let s = &c.session;
     let Some(spec) = s.spec.as_ref().filter(|_| s.link != Link::Down) else {
         return "Not connected · choose an adapter".into();
     };
     let mut parts = vec![s.link_label.clone()];
-    if let Some(b) = spec.bitrate() {
+    if let Some(b) = TransportSpec::bitrate(spec) {
         parts.push(toucanet::fmt_bitrate(b));
     }
     if let Some(d) = spec.data_bitrate() {
@@ -728,11 +922,11 @@ fn link_text(bench: &Bench) -> String {
 
 /// Every key, for the `?` dialog. Keep in sync with `bind_keys` and the
 /// README.
-pub const KEYS: [(&str, &str); 16] = [
+pub const KEYS: [(&str, &str); 17] = [
     ("⌘K", "Search or run a command"),
-    ("⇧⌘K", "Connection"),
+    ("⇧⌘K", "Channel: adapter, bit rate, DBC files"),
     ("⌘1 … ⌘4", "Traffic, Plot, Rules, Flash"),
-    ("⌘O", "Open a DBC"),
+    ("⌘O", "Add a DBC"),
     ("⇧⌘O", "Open rules"),
     ("⌘L", "Start / stop recording"),
     ("⌘↩", "Send the selected message once"),
@@ -740,7 +934,8 @@ pub const KEYS: [(&str, &str); 16] = [
     ("↑ ↓  j k", "Previous / next row"),
     ("Space", "Pause / resume the table or plot"),
     ("⌘S", "Save the rules"),
-    ("⌫", "Delete the selected node"),
+    ("⌫", "Delete the selected rule"),
+    ("⇧ click", "Several networks in a network filter"),
     ("⌘= ⌘-", "Shorter / longer plot window"),
     ("Esc", "Clear the filter, close a dialog"),
     ("?", "These shortcuts"),

@@ -1,16 +1,16 @@
 //! Small pieces every view draws the same way.
 
-use std::time::Instant;
-
 use gpui::{
-    AnyElement, App, Div, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, div,
-    prelude::FluentBuilder, px,
+    AnyElement, App, ClickEvent, Div, Entity, FontWeight, Hsla, IntoElement, ParentElement,
+    SharedString, Styled, div, prelude::*, px,
 };
-use gpui_component::{ActiveTheme, Icon, Sizable};
+use gpui_component::{ActiveTheme, Icon, Sizable, tooltip::Tooltip};
 use gpui_kit_assets::IconName;
+use toucanet::rules::Op;
 use toucanet::session::Link;
 
-use crate::theme::{Pal, pal};
+use crate::bench::{Bench, Channel};
+use crate::theme::pal;
 
 /// A small upper-case label over a group: "TRANSMIT", "TIMING".
 pub fn section(label: &str, cx: &App) -> Div {
@@ -62,12 +62,89 @@ pub fn dot(color: Hsla) -> Div {
     div().size(px(8.)).rounded_full().bg(color).flex_none()
 }
 
-pub fn link_color(link: Link, p: &Pal) -> Hsla {
-    match link {
-        Link::Up => p.green,
-        Link::Retrying => p.amber,
-        Link::Down => p.dim,
+/// A channel's dot: filled while connected, a ring while not (amber while it
+/// is trying to come back).
+pub fn chan_dot(c: &Channel, cx: &App) -> Div {
+    let ring = match c.session.link {
+        Link::Up => return dot(c.color()),
+        Link::Retrying => pal(cx).amber,
+        Link::Down => c.color().opacity(0.6),
+    };
+    div()
+        .size(px(8.))
+        .rounded_full()
+        .flex_none()
+        .border_1()
+        .border_color(ring)
+}
+
+/// How a comparison reads: `≥`.
+pub fn op(op: Op) -> &'static str {
+    match op {
+        Op::Eq => "=",
+        Op::Ne => "≠",
+        Op::Lt => "<",
+        Op::Le => "≤",
+        Op::Gt => ">",
+        Op::Ge => "≥",
+        Op::Changed => "changes",
     }
+}
+
+/// Which networks to show, for traffic and rules alike: click one to see only
+/// that, shift-click to see several.
+pub fn net_filter(entity: &Entity<Bench>, cx: &App) -> Div {
+    let p = pal(cx);
+    let bench = entity.read(cx);
+    let part = |id: SharedString, on: bool| {
+        div()
+            .id(id)
+            .h(px(22.))
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .text_size(px(12.))
+            .text_color(if on { p.text } else { p.muted })
+            .when(on, |d| d.bg(p.p3))
+            .when(!on, |d| d.hover(|d| d.text_color(p.text)))
+    };
+    let all = entity.clone();
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_0p5()
+        .p(px(2.))
+        .rounded(px(7.))
+        .bg(p.p2)
+        .child(
+            part("net-all".into(), bench.shown.is_empty())
+                .child("All")
+                .on_click(move |_, _, cx| {
+                    all.update(cx, |b, cx| {
+                        b.shown.clear();
+                        cx.notify();
+                    })
+                }),
+        )
+        .children(bench.channels.iter().map(|c| {
+            let (id, entity) = (c.id, entity.clone());
+            part(format!("net-{id}").into(), bench.shown.contains(&id))
+                .child(dot(c.color()).size(px(7.)))
+                .child(div().max_w(px(110.)).truncate().child(c.cfg.name.clone()))
+                .tooltip(|window, cx| {
+                    Tooltip::new("Only this network. Shift-click for several").build(window, cx)
+                })
+                .on_click(move |ev: &ClickEvent, _, cx| {
+                    let several = ev.modifiers().shift;
+                    entity.update(cx, |b, cx| {
+                        b.show_net(id, several);
+                        cx.notify();
+                    });
+                })
+        }))
 }
 
 pub fn icon(name: IconName, size: f32, color: Hsla) -> Icon {
@@ -171,19 +248,6 @@ pub fn thousands(n: u64) -> String {
         out.push(ch);
     }
     out
-}
-
-/// "just now", "4 s ago", "2 min ago".
-pub fn ago(t: Option<Instant>) -> String {
-    let Some(t) = t else {
-        return "never".into();
-    };
-    let s = t.elapsed().as_secs();
-    match s {
-        0 => "just now".into(),
-        1..=59 => format!("{s} s ago"),
-        _ => format!("{} min ago", s / 60),
-    }
 }
 
 pub fn file_name(p: &std::path::Path) -> String {

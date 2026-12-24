@@ -123,7 +123,7 @@ impl Bus {
 
             if self.transport.is_some() {
                 for (id, data) in self.cyclic.take_due(Instant::now()) {
-                    self.transmit(id, &data);
+                    self.transmit(&Frame::new(id, data));
                 }
                 self.drain();
             } else {
@@ -142,9 +142,11 @@ impl Bus {
             Command::Connect(spec) => self.connect(spec),
             Command::Disconnect => self.disconnect(),
             Command::Send { id, data } => {
-                self.transmit(id, &data);
+                self.transmit(&Frame::new(id, data));
                 self.report_now();
             }
+            // No report each time: a rule can forward a whole bus.
+            Command::Forward(frame) => self.transmit(&frame),
             Command::SetCyclic {
                 key,
                 id,
@@ -159,6 +161,8 @@ impl Bus {
             Command::Flash { firmware, options } => self.flash(&firmware, &options),
             // Only meaningful while a flash runs; see `flash`.
             Command::CancelFlash | Command::Key(_) => {}
+            // For rules at the far end of a remote interface.
+            Command::Value { .. } | Command::Rules { .. } => {}
             Command::Shutdown => self.running = false,
         }
     }
@@ -206,6 +210,7 @@ impl Bus {
                     spec,
                     who,
                     resumed: false,
+                    rules: false,
                 });
             }
             Err(e) => {
@@ -259,6 +264,7 @@ impl Bus {
                     spec,
                     who,
                     resumed: true,
+                    rules: false,
                 });
             }
             Err(e) => {
@@ -272,23 +278,22 @@ impl Bus {
         }
     }
 
-    fn transmit(&mut self, id: embedded_can::Id, data: &crate::transport::Payload) {
+    fn transmit(&mut self, frame: &Frame) {
         let Some(t) = self.transport.as_mut() else {
             self.emit(Event::BusError("not connected".into()));
             return;
         };
-        let frame = Frame::new(id, *data);
-        match t.send(&frame) {
+        match t.send(frame) {
             Ok(()) => {
                 self.stats.tx += 1;
-                self.log(&frame, true, false);
+                self.log(frame, true, false);
             }
             Err(e) => {
                 self.stats.tx_errors += 1;
                 let fatal = matches!(e, transport::TransportError::Disconnected);
                 self.emit(Event::BusError(format!(
                     "tx {}: {e}",
-                    crate::canid::display(id)
+                    crate::canid::display(frame.id)
                 )));
                 if fatal {
                     self.lost_link();
@@ -325,7 +330,8 @@ impl Bus {
                     return;
                 }
             }
-            if Instant::now() >= deadline {
+            // A frame a rule forwards here must not wait for this bus to go quiet.
+            if Instant::now() >= deadline || !self.commands.is_empty() {
                 return;
             }
         }

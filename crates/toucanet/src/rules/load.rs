@@ -4,12 +4,13 @@
 //! explain itself, so every name is checked at load time and anything unknown
 //! is reported.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow};
 use serde::Deserialize;
 
-use super::{Act, Condition, Op, Rule, RuleSet, Source};
+use super::{Act, Condition, Do, MessageRef, Op, Rule, RuleSet, Source, Value};
 use crate::dbc::Database;
 
 /// Looked for next to the DBC and in the working directory.
@@ -27,6 +28,8 @@ struct RuleSpec {
     #[serde(default = "enabled_by_default")]
     enabled: bool,
     #[serde(default)]
+    on: Vec<OnSpec>,
+    #[serde(default)]
     all: Vec<CondSpec>,
     #[serde(default)]
     any: Vec<CondSpec>,
@@ -38,7 +41,16 @@ fn enabled_by_default() -> bool {
 }
 
 #[derive(Deserialize)]
+struct OnSpec {
+    #[serde(default)]
+    channel: String,
+    message: String,
+}
+
+#[derive(Deserialize)]
 struct CondSpec {
+    #[serde(default)]
+    channel: String,
     message: String,
     signal: String,
     #[serde(default)]
@@ -50,131 +62,167 @@ struct CondSpec {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-enum ActSpec {
-    Set {
+#[serde(untagged)]
+enum ValueSpec {
+    Fixed(f64),
+    From {
+        #[serde(default)]
+        channel: String,
         message: String,
         signal: String,
-        value: f64,
-    },
-    Send {
-        message: String,
-    },
-    Cyclic {
-        message: String,
-        period_ms: f64,
-    },
-    Stop {
-        message: String,
+        #[serde(default = "one")]
+        scale: f64,
+        #[serde(default)]
+        offset: f64,
     },
 }
 
-pub fn load(path: &Path, db: &Database) -> anyhow::Result<RuleSet> {
+fn one() -> f64 {
+    1.0
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    Set,
+    Send,
+    Cyclic,
+    Stop,
+    Mirror,
+}
+
+#[derive(Deserialize)]
+struct ActSpec {
+    action: Action,
+    #[serde(default)]
+    channel: String,
+    message: Option<String>,
+    period_ms: Option<f64>,
+    /// `set` with one signal has a short form: `signal` and `value`.
+    signal: Option<String>,
+    value: Option<ValueSpec>,
+    #[serde(default)]
+    set: BTreeMap<String, ValueSpec>,
+}
+
+impl From<ValueSpec> for Value {
+    fn from(v: ValueSpec) -> Self {
+        match v {
+            ValueSpec::Fixed(v) => Value::Fixed(v),
+            ValueSpec::From {
+                channel,
+                message,
+                signal,
+                scale,
+                offset,
+            } => Value::From {
+                channel,
+                message,
+                signal,
+                scale,
+                offset,
+            },
+        }
+    }
+}
+
+impl From<CondSpec> for Condition {
+    fn from(c: CondSpec) -> Self {
+        Condition {
+            channel: c.channel,
+            source: c.source,
+            message: c.message,
+            signal: c.signal,
+            op: c.op,
+            value: c.value,
+            seen: None,
+        }
+    }
+}
+
+impl ActSpec {
+    fn build(self) -> Result<Act, String> {
+        let what = match self.action {
+            Action::Set => Do::Set,
+            Action::Send => Do::Send,
+            Action::Cyclic => Do::Cyclic(self.period_ms.ok_or("a cyclic needs a period_ms")?),
+            Action::Stop => Do::Stop,
+            Action::Mirror => Do::Mirror,
+        };
+        let message = match (what, self.message) {
+            (Do::Mirror, _) => String::new(),
+            (_, Some(m)) => m,
+            (_, None) => return Err("an action needs a message".into()),
+        };
+        let mut set: Vec<(String, Value)> =
+            self.set.into_iter().map(|(s, v)| (s, v.into())).collect();
+        match (self.signal, self.value) {
+            (Some(s), Some(v)) => set.push((s, v.into())),
+            (None, None) => {}
+            _ => return Err("signal and value go together".into()),
+        }
+        if what == Do::Set && set.is_empty() {
+            return Err("a set needs a signal and a value".into());
+        }
+        Ok(Act {
+            what,
+            channel: self.channel,
+            message,
+            set,
+        })
+    }
+}
+
+/// The rules in a file's text. Names are not checked here.
+pub fn parse(text: &str) -> Result<Vec<Rule>, String> {
+    let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
+    let rule = |spec: RuleSpec| {
+        let then: Result<Vec<Act>, String> = spec.then.into_iter().map(ActSpec::build).collect();
+        Ok(Rule {
+            enabled: spec.enabled,
+            on: spec
+                .on
+                .into_iter()
+                .map(|m| MessageRef {
+                    channel: m.channel,
+                    message: m.message,
+                })
+                .collect(),
+            all: spec.all.into_iter().map(Condition::from).collect(),
+            any: spec.any.into_iter().map(Condition::from).collect(),
+            then: then.map_err(|e| format!("rule {}: {e}", spec.name))?,
+            ..Rule::new(spec.name)
+        })
+    };
+    file.rule.into_iter().map(rule).collect()
+}
+
+/// `nets` names every channel with its DBC, the first one being the default.
+pub fn load(path: &Path, nets: &[(&str, &Database)]) -> anyhow::Result<RuleSet> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let file: File = toml::from_str(&text).map_err(|e| anyhow!("{}: {e}", path.display()))?;
-
-    let mut warnings = Vec::new();
-    let mut rules = Vec::new();
-    for spec in file.rule {
-        // Collected per rule so the panel can point at the one that is broken,
-        // not just report a count.
-        let mut mine: Vec<String> = Vec::new();
-        if spec.then.is_empty() {
-            mine.push("has no actions, so it does nothing".into());
-        }
-        if spec.all.is_empty() && spec.any.is_empty() {
-            mine.push("has no conditions, so it never fires".into());
-        }
-        let convert = |c: CondSpec, warnings: &mut Vec<String>| {
-            check(db, &c.message, Some(&c.signal), warnings);
-            Condition {
-                source: c.source,
-                message: c.message,
-                signal: c.signal,
-                op: c.op,
-                value: c.value,
-                seen: None,
-            }
-        };
-        let all = spec
-            .all
-            .into_iter()
-            .map(|c| convert(c, &mut mine))
-            .collect();
-        let any = spec
-            .any
-            .into_iter()
-            .map(|c| convert(c, &mut mine))
-            .collect();
-
-        let then = spec
-            .then
-            .into_iter()
-            .map(|a| match a {
-                ActSpec::Set {
-                    message,
-                    signal,
-                    value,
-                } => {
-                    check(db, &message, Some(&signal), &mut mine);
-                    Act::Set {
-                        message,
-                        signal,
-                        value,
-                    }
-                }
-                ActSpec::Send { message } => {
-                    check(db, &message, None, &mut mine);
-                    Act::Send { message }
-                }
-                ActSpec::Cyclic { message, period_ms } => {
-                    check(db, &message, None, &mut mine);
-                    if period_ms <= 0.0 {
-                        mine.push("period must be above zero".into());
-                    }
-                    Act::Cyclic { message, period_ms }
-                }
-                ActSpec::Stop { message } => Act::Stop { message },
-            })
-            .collect();
-
-        warnings.extend(mine.iter().map(|w| format!("{}: {w}", spec.name)));
-        rules.push(Rule {
-            name: spec.name,
-            enabled: spec.enabled,
-            all,
-            any,
-            then,
-            fired: 0,
-            last_fired: None,
-            warning: mine.into_iter().next(),
-            holding: false,
-        });
-    }
-
-    Ok(RuleSet {
+    let rules = parse(&text).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    let mut set = RuleSet {
         path: Some(path.to_path_buf()),
         rules,
-        warnings,
-        looped: false,
-    })
+        ..RuleSet::default()
+    };
+    set.check(nets);
+    Ok(set)
 }
 
-/// Names checked against the DBC, but only when one is loaded: rules may be
-/// loaded first, and complaining then would be noise.
-fn check(db: &Database, message: &str, signal: Option<&str>, out: &mut Vec<String>) {
-    if db.is_empty() {
-        return;
-    }
-    let Some(def) = db.messages.iter().find(|m| m.name == message) else {
-        out.push(format!("no message named {message} in this DBC"));
-        return;
-    };
-    if let Some(signal) = signal
-        && !def.signals.iter().any(|s| s.name == signal)
-    {
-        out.push(format!("{message} has no signal named {signal}"));
+impl RuleSet {
+    /// Check every name again, after the rules, a DBC or the channels changed.
+    pub fn check(&mut self, nets: &[(&str, &Database)]) {
+        self.warnings.clear();
+        for rule in &mut self.rules {
+            // Kept per rule so a front end can point at the one that is broken,
+            // not just report a count.
+            let mine = rule.problems(nets);
+            self.warnings
+                .extend(mine.iter().map(|w| format!("{}: {w}", rule.name)));
+            rule.warning = mine.into_iter().next();
+        }
     }
 }
 

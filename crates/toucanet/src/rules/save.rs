@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::Context;
 
-use super::{Act, Condition, Op, Rule, Source};
+use super::{Act, Condition, Do, Op, Rule, Source, Value};
 use crate::trim;
 
 /// TOML string literal, escaped.
@@ -25,6 +25,52 @@ fn op_name(op: Op) -> &'static str {
     }
 }
 
+/// A number that reads back as exactly the same one.
+fn number(v: f64) -> String {
+    let short = trim(v);
+    if short.parse() == Ok(v) {
+        short
+    } else {
+        toml::Value::Float(v).to_string()
+    }
+}
+
+/// `channel = "Body", `, left out for the first channel.
+fn channel(name: &str) -> String {
+    if name.is_empty() {
+        String::new()
+    } else {
+        format!("channel = {}, ", quote(name))
+    }
+}
+
+fn value(v: &Value) -> String {
+    match v {
+        Value::Fixed(v) => number(*v),
+        Value::From {
+            channel: ch,
+            message,
+            signal,
+            scale,
+            offset,
+        } => {
+            let mut out = format!(
+                "{{ {}message = {}, signal = {}",
+                channel(ch),
+                quote(message),
+                quote(signal)
+            );
+            if *scale != 1.0 {
+                out.push_str(&format!(", scale = {}", number(*scale)));
+            }
+            if *offset != 0.0 {
+                out.push_str(&format!(", offset = {}", number(*offset)));
+            }
+            out + " }"
+        }
+    }
+}
+
 fn condition(c: &Condition) -> String {
     let source = match c.source {
         Source::Rx => String::new(),
@@ -32,10 +78,11 @@ fn condition(c: &Condition) -> String {
     };
     let value = match c.op {
         Op::Changed => String::new(),
-        _ => format!(", value = {}", trim(c.value)),
+        _ => format!(", value = {}", number(c.value)),
     };
     format!(
-        "{{ {source}message = {}, signal = {}, op = \"{}\"{value} }}",
+        "{{ {source}{}message = {}, signal = {}, op = \"{}\"{value} }}",
+        channel(&c.channel),
         quote(&c.message),
         quote(&c.signal),
         op_name(c.op)
@@ -43,25 +90,36 @@ fn condition(c: &Condition) -> String {
 }
 
 fn action(a: &Act) -> String {
-    match a {
-        Act::Set {
-            message,
-            signal,
-            value,
-        } => format!(
-            "{{ action = \"set\", message = {}, signal = {}, value = {} }}",
-            quote(message),
-            quote(signal),
-            trim(*value)
-        ),
-        Act::Send { message } => format!("{{ action = \"send\", message = {} }}", quote(message)),
-        Act::Cyclic { message, period_ms } => format!(
-            "{{ action = \"cyclic\", message = {}, period_ms = {} }}",
-            quote(message),
-            trim(*period_ms)
-        ),
-        Act::Stop { message } => format!("{{ action = \"stop\", message = {} }}", quote(message)),
+    let (name, extra) = match a.what {
+        Do::Set => ("set", String::new()),
+        Do::Send => ("send", String::new()),
+        Do::Cyclic(ms) => ("cyclic", format!(", period_ms = {}", number(ms))),
+        Do::Stop => ("stop", String::new()),
+        Do::Mirror => ("mirror", String::new()),
+    };
+    let mut out = format!("{{ action = \"{name}\", {}", channel(&a.channel));
+    if a.what == Do::Mirror {
+        out.truncate(out.len() - 2); // no message to come after the comma
+    } else {
+        out.push_str(&format!("message = {}", quote(&a.message)));
     }
+    out.push_str(&extra);
+    match a.set.as_slice() {
+        [] => {}
+        [(signal, v)] if a.what == Do::Set => out.push_str(&format!(
+            ", signal = {}, value = {}",
+            quote(signal),
+            value(v)
+        )),
+        set => {
+            let set: Vec<String> = set
+                .iter()
+                .map(|(s, v)| format!("{} = {}", quote(s), value(v)))
+                .collect();
+            out.push_str(&format!(", set = {{ {} }}", set.join(", ")));
+        }
+    }
+    out + " }"
 }
 
 fn list(out: &mut String, key: &str, items: Vec<String>) {
@@ -85,6 +143,14 @@ pub fn to_toml(rules: &[Rule]) -> String {
         if !rule.enabled {
             out.push_str("enabled = false\n");
         }
+        let on = |m: &super::MessageRef| {
+            format!(
+                "{{ {}message = {} }}",
+                channel(&m.channel),
+                quote(&m.message)
+            )
+        };
+        list(&mut out, "on", rule.on.iter().map(on).collect());
         list(&mut out, "all", rule.all.iter().map(condition).collect());
         list(&mut out, "any", rule.any.iter().map(condition).collect());
         list(&mut out, "then", rule.then.iter().map(action).collect());
@@ -107,6 +173,7 @@ pub fn write(path: &Path, rules: &[Rule]) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::dbc::Database;
+    use crate::rules::MessageRef;
 
     /// Whatever the editor writes must load back as the same rules.
     #[test]
@@ -116,59 +183,90 @@ mod tests {
         let path = dir.join("r.toml");
         std::fs::write(&path, "# my comments\n").unwrap();
 
-        let rules = vec![Rule {
-            name: "a \"quoted\" name".into(),
-            enabled: false,
-            all: vec![Condition {
-                source: Source::Tx,
-                message: "M".into(),
-                signal: "s".into(),
-                op: Op::Ge,
-                value: 2.5,
-                seen: None,
-            }],
-            any: vec![Condition {
-                source: Source::Rx,
-                message: "N".into(),
-                signal: "t".into(),
-                op: Op::Changed,
-                value: 0.0,
-                seen: None,
-            }],
-            then: vec![
-                Act::Set {
-                    message: "M".into(),
-                    signal: "s".into(),
-                    value: -1.0,
-                },
-                Act::Send {
-                    message: "M".into(),
-                },
-                Act::Cyclic {
-                    message: "M".into(),
-                    period_ms: 10.0,
-                },
-                Act::Stop {
-                    message: "M".into(),
-                },
-            ],
-            fired: 3,
-            last_fired: None,
-            warning: None,
-            holding: false,
+        let from = Value::From {
+            channel: "Body".into(),
+            message: "N".into(),
+            signal: "t".into(),
+            scale: 0.1,
+            offset: -1.0 / 3.0,
+        };
+        let act = |what, set: &[(&str, Value)]| Act {
+            set: set
+                .iter()
+                .map(|(s, v)| (s.to_string(), v.clone()))
+                .collect(),
+            ..Act::new(what, "Body", if what == Do::Mirror { "" } else { "M" })
+        };
+        let mut old = Rule::new("old style");
+        old.enabled = false;
+        old.all = vec![Condition {
+            source: Source::Tx,
+            message: "M".into(),
+            signal: "s".into(),
+            op: Op::Ge,
+            value: 2.5,
+            ..Default::default()
         }];
+        old.any = vec![Condition {
+            channel: "Body".into(),
+            message: "N".into(),
+            signal: "t".into(),
+            op: Op::Changed,
+            ..Default::default()
+        }];
+        old.then = vec![
+            Act {
+                set: vec![("s".into(), Value::Fixed(-1.0))],
+                ..Act::new(Do::Set, "", "M")
+            },
+            Act::new(Do::Send, "", "M"),
+            Act::new(Do::Cyclic(10.0), "", "M"),
+            Act::new(Do::Stop, "", "M"),
+        ];
+        let mut new = Rule::new("a \"quoted\" name");
+        new.on = vec![
+            MessageRef {
+                channel: String::new(),
+                message: super::super::EVERY.into(),
+            },
+            MessageRef {
+                channel: "Body".into(),
+                message: "N".into(),
+            },
+        ];
+        new.then = vec![
+            act(Do::Mirror, &[]),
+            act(Do::Mirror, &[("odd name", Value::Fixed(1e-9))]),
+            act(Do::Set, &[("s", from.clone())]),
+            act(Do::Send, &[("s", from), ("u", Value::Fixed(3.0))]),
+        ];
+        let rules = vec![old, new];
         write(&path, &rules).unwrap();
-        let back = super::super::load::load(&path, &Database::default()).unwrap();
+        let back = super::super::load::load(&path, &[("", &Database::default())]).unwrap();
         let backup = std::fs::read_to_string(dir.join("r.toml.bak")).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(backup, "# my comments\n", "the old file is kept");
-        let r = &back.rules[0];
-        assert_eq!(r.name, rules[0].name);
-        assert!(!r.enabled);
-        assert_eq!(r.all[0].describe(), rules[0].all[0].describe());
-        assert_eq!(r.any[0].describe(), rules[0].any[0].describe());
-        let acts = |r: &Rule| r.then.iter().map(Act::describe).collect::<Vec<_>>();
-        assert_eq!(acts(r), acts(&rules[0]));
+        for (back, rule) in back.rules.iter().zip(&rules) {
+            assert_eq!(back.name, rule.name);
+            assert_eq!(back.enabled, rule.enabled);
+            assert_eq!(back.on, rule.on);
+            assert_eq!(back.then, rule.then);
+            assert_eq!(back.summary(), rule.summary());
+        }
+        assert_eq!(back.rules.len(), rules.len());
+    }
+
+    /// Files written before channels existed mean what they did.
+    #[test]
+    fn the_example_file_loads_as_before() {
+        let text = include_str!("../../../../examples/demo.rules.toml");
+        let rules = super::super::load::parse(text).unwrap();
+        assert_eq!(
+            rules[0].summary(),
+            "when MotorStatus.ready == 1 then set MotorCommand.enable = 1, \
+             cyclic MotorCommand every 10 ms"
+        );
+        assert!(rules.iter().all(|r| r.channels() == [""]));
     }
 }

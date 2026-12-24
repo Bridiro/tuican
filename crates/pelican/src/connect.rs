@@ -1,10 +1,10 @@
-//! The connection popover under the top bar's pill: every adapter found,
-//! what each known telecan server offers, the bit rates, or a log to replay as
-//! if it were a bus.
+//! The popover under a channel's chip in the top bar: its name and colour,
+//! every adapter found, what each known telecan server offers, the bit rates,
+//! a log to replay as if it were a bus, and the DBC files that describe it.
 
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, FontWeight, SharedString, Subscription, Window, div,
-    prelude::*, px,
+    AnyElement, App, Context, Entity, EventEmitter, FontWeight, SharedString, Subscription, Window,
+    div, prelude::*, px,
 };
 use gpui_component::{
     Disableable, Sizable,
@@ -13,14 +13,13 @@ use gpui_component::{
     tab::{Tab, TabBar},
 };
 use gpui_kit_assets::IconName;
-use toucanet::bus::command::Command;
 use toucanet::remote::{self, Address, servers};
 use toucanet::session::Link;
 use toucanet::transport::spec::{COMMON_BITRATES, DATA_BITRATES};
 use toucanet::transport::{TransportSpec, discover};
 
-use crate::bench::Bench;
-use crate::theme::pal;
+use crate::bench::{Bench, Channel};
+use crate::theme::{self, pal};
 use crate::ui;
 use crate::workspace::pick_file;
 
@@ -37,6 +36,10 @@ struct Server {
 
 pub struct ConnectView {
     bench: Entity<Bench>,
+    /// The channel it is open for.
+    channel: u32,
+    name: Entity<InputState>,
+    name_problem: Option<String>,
     found: Vec<discover::Candidate>,
     servers: Vec<Server>,
     chosen: Option<TransportSpec>,
@@ -57,45 +60,78 @@ impl EventEmitter<Dismiss> for ConnectView {}
 
 impl ConnectView {
     pub fn new(bench: Entity<Bench>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let s = bench.read(cx).settings.clone();
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("telecan://KEY@HOST"));
-        let subs = vec![cx.subscribe_in(
-            &address,
-            window,
-            |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::PressEnter { .. } => this.add_server(window, cx),
-                InputEvent::Change => {
-                    this.problem = None;
+        let subs = vec![
+            cx.subscribe_in(
+                &address,
+                window,
+                |this, _, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::PressEnter { .. } => this.add_server(window, cx),
+                    InputEvent::Change => {
+                        this.problem = None;
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe(&name, |this, name, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let (id, name) = (this.channel, name.read(cx).value());
+                    let done = this
+                        .bench
+                        .update(cx, |b, cx| b.rename_channel(id, &name, cx));
+                    this.name_problem = done.err();
                     cx.notify();
                 }
-                _ => {}
-            },
-        )];
+            }),
+        ];
         Self {
             bench,
+            channel: 0,
+            name,
+            name_problem: None,
             found: Vec::new(),
             servers: Vec::new(),
-            chosen: s.interface,
+            chosen: None,
             scan: 0,
             address,
             adding: false,
             problem: None,
-            nominal: s.bitrate,
-            data: s.data_bitrate,
+            nominal: 500_000,
+            data: None,
             _subs: subs,
         }
     }
 
-    /// Look for adapters again, here and on every known server; the popover
-    /// calls this each time it opens.
-    pub fn rescan(&mut self, cx: &mut Context<Self>) {
+    fn target<'a>(&self, cx: &'a App) -> &'a Channel {
+        let b = self.bench.read(cx);
+        b.channel(self.channel).unwrap_or(&b.channels[0])
+    }
+
+    /// Get ready to be shown for a channel.
+    pub fn show(&mut self, channel: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.channel = channel;
+        let cfg = self.target(cx).cfg.clone();
+        self.chosen = cfg.interface;
+        self.nominal = cfg.bitrate;
+        self.data = cfg.data_bitrate;
+        self.name_problem = None;
+        self.adding = false;
+        self.name
+            .update(cx, |i, cx| i.set_value(cfg.name, window, cx));
+        self.rescan(cx);
+    }
+
+    /// Look for adapters again, here and on every known server.
+    fn rescan(&mut self, cx: &mut Context<Self>) {
         self.scan += 1;
         self.found = discover::scan(self.nominal);
         self.servers = Vec::new();
         for name in servers::list() {
             self.ask(name, cx);
         }
-        self.settle_choice();
+        self.settle_choice(cx);
         cx.notify();
     }
 
@@ -118,7 +154,7 @@ impl ConnectView {
                     && let Some(s) = this.servers.iter_mut().find(|s| s.name == name)
                 {
                     s.answer = Some(answer);
-                    this.settle_choice();
+                    this.settle_choice(cx);
                     cx.notify();
                 }
             })
@@ -137,8 +173,8 @@ impl ConnectView {
     }
 
     /// Keep the choice on something that exists: what was chosen if it is
-    /// there or may still turn up, else the first adapter.
-    fn settle_choice(&mut self) {
+    /// there or may still turn up, else the first adapter nobody uses.
+    fn settle_choice(&mut self, cx: &App) {
         if let Some(chosen) = &self.chosen {
             if self.offered().any(|c| c.spec.same_device(chosen)) {
                 return;
@@ -152,7 +188,9 @@ impl ConnectView {
                 return;
             }
         }
-        self.chosen = self.found.first().map(|c| c.spec.clone());
+        let bench = self.bench.read(cx);
+        let free = |c: &&discover::Candidate| bench.user_of(&c.spec, Some(self.channel)).is_none();
+        self.chosen = self.found.iter().find(free).map(|c| c.spec.clone());
     }
 
     fn add_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -179,7 +217,7 @@ impl ConnectView {
             Ok(()) => self.servers.retain(|s| s.name != name),
             Err(e) => self.problem = Some(e),
         }
-        self.settle_choice();
+        self.settle_choice(cx);
         cx.notify();
     }
 
@@ -219,6 +257,9 @@ impl ConnectView {
             TransportSpec::Remote { interface, .. } if interface == "virtual" => IconName::Repeat,
             _ => IconName::Usb,
         };
+        let used = self.bench.read(cx).user_of(&c.spec, Some(self.channel));
+        let detail = used.map_or(c.detail.clone(), |by| format!("open as {by}"));
+        let free = used.is_none();
         let spec = c.spec.clone();
         div()
             .id(id.into())
@@ -229,27 +270,25 @@ impl ConnectView {
             .px_2p5()
             .py_2()
             .rounded(px(7.))
-            .cursor_pointer()
+            .when(!free, |d| d.opacity(0.5))
+            .when(free, |d| d.cursor_pointer())
             .when(active, |d| d.bg(p.accent_soft))
-            .when(!active, |d| d.hover(|d| d.bg(p.p3)))
+            .when(!active && free, |d| d.hover(|d| d.bg(p.p3)))
             .child(ui::icon(icon, 15., if active { p.accent } else { p.muted }))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .child(div().text_sm().truncate().child(c.label.clone()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .truncate()
-                            .text_color(p.dim)
-                            .child(c.detail.clone()),
-                    ),
+                    .child(div().text_xs().truncate().text_color(p.dim).child(detail)),
             )
             .when(active, |d| {
                 d.child(ui::icon(IconName::Check, 14., p.accent))
             })
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                if !free {
+                    return;
+                }
                 this.chosen = Some(spec.clone());
                 if ev.click_count() > 1 {
                     this.connect(cx);
@@ -322,24 +361,146 @@ impl ConnectView {
         let Some(spec) = self.spec() else {
             return;
         };
-        self.bench.update(cx, |b, cx| b.connect(spec, cx));
+        let id = self.channel;
+        self.bench.update(cx, |b, cx| b.connect(id, spec, cx));
         cx.emit(Dismiss);
     }
 
     fn disconnect(&mut self, cx: &mut Context<Self>) {
-        self.bench.update(cx, |b, cx| {
-            b.session.send(Command::Disconnect);
-            cx.notify();
-        });
+        let id = self.channel;
+        self.bench.update(cx, |b, cx| b.disconnect(id, cx));
         cx.emit(Dismiss);
     }
 
     fn replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let bench = self.bench.clone();
+        let (bench, id) = (self.bench.clone(), self.channel);
         cx.emit(Dismiss);
         pick_file(window, cx, "Replay a candump log", move |path, cx| {
-            bench.update(cx, |b, cx| b.connect(TransportSpec::Replay { path }, cx));
+            bench.update(cx, |b, cx| {
+                b.connect(id, TransportSpec::Replay { path }, cx)
+            });
         });
+    }
+
+    /// What this channel is called and drawn in.
+    fn head(&self, cx: &Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let color = self.target(cx).cfg.color;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().flex_1().child(Input::new(&self.name).small()))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .children((0..theme::CHANNELS.len()).map(|k| {
+                                let on = k == color;
+                                div()
+                                    .id(("color", k))
+                                    .size(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(if on {
+                                        theme::channel(k)
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .cursor_pointer()
+                                    .child(ui::dot(theme::channel(k)).size(px(12.)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let id = this.channel;
+                                        this.bench.update(cx, |b, cx| b.set_color(id, k, cx));
+                                    }))
+                            })),
+                    ),
+            )
+            .children(
+                self.name_problem
+                    .clone()
+                    .map(|e| div().text_xs().text_color(p.red).child(e)),
+            )
+    }
+
+    /// The files describing this network.
+    fn dbcs(&self, cx: &Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let files = self.target(cx).cfg.dbc.clone();
+        let empty = files.is_empty();
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.muted)
+                            .child("DBC files"),
+                    )
+                    .child(
+                        Button::new("add-dbc")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Plus)
+                            .label("Add DBC")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let (bench, id) = (this.bench.clone(), this.channel);
+                                pick_file(window, cx, "Add a DBC", move |path, cx| {
+                                    bench.update(cx, |b, cx| b.add_dbc(id, &path, cx));
+                                });
+                            })),
+                    ),
+            )
+            .when(empty, |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.dim)
+                        .child("None yet: frames show as raw bytes."),
+                )
+            })
+            .children(files.into_iter().enumerate().map(|(i, path)| {
+                div()
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ui::icon(IconName::FileText, 13., p.dim))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(ui::file_name(&path)),
+                    )
+                    .child(
+                        Button::new(("rm-dbc", i))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::X)
+                            .tooltip("Remove it from this channel")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let (id, path) = (this.channel, path.clone());
+                                this.bench.update(cx, |b, cx| b.remove_dbc(id, &path, cx));
+                                cx.notify();
+                            })),
+                    )
+            }))
     }
 }
 
@@ -352,12 +513,14 @@ fn short_rate(bps: u32) -> String {
 }
 
 impl Render for ConnectView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let chosen = self.spec();
         let needs_rate = chosen.as_ref().is_some_and(TransportSpec::needs_bitrate);
         let may_fd = chosen.as_ref().is_some_and(TransportSpec::may_do_fd);
-        let up = self.bench.read(cx).session.link != Link::Down;
+        let up = self.target(cx).session.link != Link::Down;
+        let several = self.bench.read(cx).several();
+        let room = window.viewport_size().height - px(crate::BAR_H + 60.);
 
         // Slowest first reads left to right like a scale.
         let mut nominal: Vec<u32> = COMMON_BITRATES.to_vec();
@@ -379,7 +542,7 @@ impl Render for ConnectView {
         };
         let adapters = div()
             .id("adapters")
-            .max_h(px(320.))
+            .max_h(px(260.))
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -438,11 +601,15 @@ impl Render for ConnectView {
             );
 
         div()
-            .w(px(380.))
+            .id("channel")
+            .w(px(400.))
+            .max_h(room)
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_3()
             .p_1()
+            .child(self.head(cx))
             .child(
                 div()
                     .flex()
@@ -451,8 +618,9 @@ impl Render for ConnectView {
                     .child(
                         div()
                             .flex_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Connection"),
+                            .text_size(px(11.5))
+                            .text_color(p.muted)
+                            .child("Adapter"),
                     )
                     .child(
                         Button::new("new-server")
@@ -515,11 +683,26 @@ impl Render for ConnectView {
                     cx,
                 ))
             })
+            .child(self.dbcs(cx))
             .child(
                 div()
                     .flex()
                     .gap_2()
                     .pt_1()
+                    .when(several, |d| {
+                        d.child(
+                            Button::new("remove-channel")
+                                .small()
+                                .ghost()
+                                .label("Remove")
+                                .tooltip("Remove this channel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let id = this.channel;
+                                    this.bench.update(cx, |b, cx| b.remove_channel(id, cx));
+                                    cx.emit(Dismiss);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("replay")
                             .small()

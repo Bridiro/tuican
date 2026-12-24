@@ -144,6 +144,15 @@ impl TransportSpec {
         }
     }
 
+    /// Whether what is sent comes back as if another node had sent it.
+    pub fn loops_back(&self) -> bool {
+        match self {
+            TransportSpec::Virtual => true,
+            TransportSpec::Remote { interface, .. } => interface == "virtual",
+            _ => false,
+        }
+    }
+
     /// Identity ignoring the bitrate, for "is this the one I used last time?".
     pub fn same_device(&self, other: &Self) -> bool {
         match (self, other) {

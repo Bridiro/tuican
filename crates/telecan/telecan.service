@@ -1,4 +1,4 @@
-# /etc/systemd/system/telecan.service
+# Installed by `sudo telecan install`, which adds the options given to it.
 [Unit]
 Description=CAN adapters for tuican and pelican over the network
 After=network.target

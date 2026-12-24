@@ -1,12 +1,16 @@
 //! One session per connection, each with a bus thread of its own: exactly what
 //! a local app has, reached over the network. Several clients can therefore
 //! use different adapters at once, under the same rules as several local apps.
+//!
+//! One client with several channels opens a connection for each. When it sends
+//! rules, its connections say they belong together, and the rules then act on
+//! all of them here, without the frames crossing the network.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::net::TcpListener;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, select, unbounded};
@@ -15,7 +19,12 @@ use toucanet::bus::event::Event;
 use toucanet::flash::{Firmware, SeedKey, srec::Segment};
 use toucanet::remote::Key;
 use toucanet::remote::channel::{self, Incoming, Outgoing, PING_EVERY};
-use toucanet::remote::wire::{self, CAP_FLASH, Interface, MAX_CYCLIC, MAX_MESSAGE, Reply, Request};
+use toucanet::remote::wire::{
+    self, CAP_FLASH, CAP_RULES, Interface, MAX_CYCLIC, MAX_MESSAGE, Reply, Request,
+};
+use toucanet::rules::MIN_PERIOD;
+use toucanet::rules::host::{Host, Seat, Shared};
+use toucanet::rules::ship;
 use toucanet::transport::{TransportSpec, discover};
 
 /// Connections at once, counting those that have not proved they have the key.
@@ -29,12 +38,18 @@ const MIN_CLIENT_MESSAGE: usize = 1024;
 /// seconds of a full 1 Mbit/s bus.
 const BACKLOG: usize = 30_000;
 const MAX_FIRMWARE: u64 = 64 << 20;
-/// A period of zero would keep the bus thread from doing anything else.
-const MIN_PERIOD: Duration = Duration::from_micros(100);
+/// Slots from here on are for periodic sends that rules started.
+const RULE_SLOTS: u16 = 0x8000;
+
+/// The rules of each client that has some here, by the number it goes by.
+type Benches = Arc<Mutex<HashMap<u64, Weak<Mutex<Host>>>>>;
+/// Message name to slot, for the counts and the periodic sends of rules.
+type Slots = Arc<Mutex<HashMap<String, u16>>>;
 
 /// Serve until the process ends.
 pub fn serve(listener: TcpListener, key: Key, name: String) {
     let live = Arc::new(AtomicUsize::new(0));
+    let benches = Benches::default();
     for tcp in listener.incoming() {
         let tcp = match tcp {
             Ok(tcp) => tcp,
@@ -50,7 +65,7 @@ pub fn serve(listener: TcpListener, key: Key, name: String) {
             continue;
         }
         let guard = Guard(live.clone());
-        let (key, name) = (key.clone(), name.clone());
+        let (key, name, benches) = (key.clone(), name.clone(), benches.clone());
         std::thread::spawn(move || {
             let _guard = guard;
             let peer = tcp
@@ -59,7 +74,7 @@ pub fn serve(listener: TcpListener, key: Key, name: String) {
             match channel::accept(tcp, &key) {
                 Ok((out, incoming)) => {
                     tracing::info!("{peer} connected");
-                    let why = match session(out, incoming, &name) {
+                    let why = match session(out, incoming, &name, &benches) {
                         Ok(()) => "gone".into(),
                         Err(e) => e.to_string(),
                     };
@@ -80,25 +95,44 @@ impl Drop for Guard {
     }
 }
 
-fn session(mut out: Outgoing, mut incoming: Incoming, name: &str) -> io::Result<()> {
+fn session(
+    mut out: Outgoing,
+    mut incoming: Incoming,
+    name: &str,
+    benches: &Benches,
+) -> io::Result<()> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
     let limit = greet(&mut out, &mut incoming, name)?;
     let start = Instant::now();
-    let (commands, bus_commands) = unbounded();
-    let (bus_events, events) = unbounded();
-    let bus = toucanet::bus::spawn(bus_commands, bus_events);
+    // On its own until rules say which others it belongs with.
+    let alone = Shared::default();
+    let hosted = Seat::spawn(&alone, NEXT.fetch_add(1, Ordering::Relaxed));
+    let slots = Slots::default();
     let (replies_tx, replies) = unbounded();
-    let reader = std::thread::spawn(move || {
-        let result = read(&mut incoming, &commands, replies_tx);
-        // The client is gone, so nothing may go on being sent in its name.
-        // Shutting the bus thread down stops it all and frees the adapter.
-        let _ = commands.send(Command::CancelFlash);
-        let _ = commands.send(Command::Shutdown);
-        result
+    let reader = std::thread::spawn({
+        let (benches, slots) = (benches.clone(), slots.clone());
+        let (seat, commands) = (hosted.seat, hosted.commands);
+        move || {
+            let result = read(
+                &mut incoming,
+                &seat,
+                &commands,
+                replies_tx,
+                &slots,
+                &benches,
+            );
+            // The client is gone, so nothing may go on being sent in its name.
+            // Shutting the bus thread down stops it all and frees the adapter.
+            seat.leave();
+            let _ = commands.send(Command::CancelFlash);
+            let _ = commands.send(Command::Shutdown);
+            result
+        }
     });
-    let written = write(&mut out, limit, start, &events, &replies);
+    let written = write(&mut out, limit, start, &hosted.events, &replies, &slots);
     drop(out); // hangs up, which is what ends the reader
     let read = reader.join().unwrap_or(Ok(()));
-    let _ = bus.join();
+    let _ = hosted.bus.join();
     match read {
         Err(e) if e.kind() == ErrorKind::UnexpectedEof => written,
         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -124,7 +158,7 @@ fn greet(out: &mut Outgoing, incoming: &mut Incoming, name: &str) -> io::Result<
         version: wire::VERSION,
         max_message: MAX_MESSAGE as u16,
         max_cyclic: MAX_CYCLIC,
-        caps: CAP_FLASH,
+        caps: CAP_FLASH | CAP_RULES,
         name: name.into(),
     }
     .encode(&mut msg);
@@ -158,11 +192,16 @@ fn requests(message: &[u8]) -> io::Result<Vec<Request>> {
 /// Client to bus thread, until the client goes away.
 fn read(
     incoming: &mut Incoming,
+    seat: &Seat,
     commands: &Sender<Command>,
     replies: Sender<Reply>,
+    slots: &Slots,
+    benches: &Benches,
 ) -> io::Result<()> {
     let mut firmware = Upload::default();
-    let mut slots = HashSet::new();
+    let mut rules = Vec::new();
+    // This connection's bench, so its rules live as long as it does.
+    let mut bench: Option<(u64, Shared)> = None;
     let reply = |r| {
         let _ = replies.send(r);
     };
@@ -189,7 +228,7 @@ fn read(
                         )));
                         continue;
                     };
-                    slots.clear();
+                    lock(slots).clear();
                     Command::Connect(
                         spec.with_bitrate(bitrate)
                             .with_data_bitrate((data_bitrate != 0).then_some(data_bitrate)),
@@ -197,30 +236,35 @@ fn read(
                 }
                 Request::Close => Command::Disconnect,
                 Request::Send { id, data } => Command::Send { id, data },
+                Request::Forward(frame) => Command::Forward(frame),
                 Request::SetCyclic {
                     slot,
+                    name,
                     period,
                     id,
                     data,
                 } => {
-                    if !slots.contains(&slot) && slots.len() >= MAX_CYCLIC as usize {
+                    let key = key(slot, name);
+                    let mut slots = lock(slots);
+                    if !slots.contains_key(&key) && slots.len() >= MAX_CYCLIC as usize {
                         reply(Reply::Error("too many periodic sends".into()));
                         continue;
                     }
-                    slots.insert(slot);
+                    slots.insert(key.clone(), slot);
                     Command::SetCyclic {
-                        key: slot.to_string(),
+                        key,
                         id,
                         data,
                         period: period.max(MIN_PERIOD),
                     }
                 }
-                Request::ClearCyclic(slot) => {
-                    slots.remove(&slot);
-                    Command::ClearCyclic(slot.to_string())
+                Request::ClearCyclic { slot, name } => {
+                    let key = key(slot, name);
+                    lock(slots).remove(&key);
+                    Command::ClearCyclic(key)
                 }
                 Request::ClearAllCyclic => {
-                    slots.clear();
+                    lock(slots).clear();
                     Command::ClearAllCyclic
                 }
                 Request::Trace(on) => Command::Trace(on),
@@ -243,10 +287,78 @@ fn read(
                 },
                 Request::CancelFlash => Command::CancelFlash,
                 Request::Key(key) => Command::Key(key),
+                Request::Value {
+                    message,
+                    signal,
+                    value,
+                } => Command::Value {
+                    message,
+                    signal,
+                    value,
+                },
+                Request::Rules {
+                    bench: number,
+                    last,
+                    channel,
+                    text,
+                } => {
+                    if rules.len() + text.len() > ship::MAX_DOC {
+                        return Err(invalid("its rules are too long"));
+                    }
+                    rules.extend(text);
+                    if last {
+                        let text = String::from_utf8(std::mem::take(&mut rules));
+                        let doc = text.map_err(|e| e.to_string()).and_then(|t| ship::read(&t));
+                        match doc {
+                            Ok(doc) => {
+                                let host = join(&mut bench, number, benches);
+                                seat.rename(&channel);
+                                seat.move_to(&host);
+                                tracing::info!("running {} rules", doc.rules.len());
+                                host.lock().take(doc);
+                            }
+                            Err(e) => reply(Reply::Error(format!("the rules do not work: {e}"))),
+                        }
+                    }
+                    continue;
+                }
             };
+            seat.on_command(&command);
             let _ = commands.send(command);
         }
     }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the bus thread knows a periodic send by.
+fn key(slot: u16, name: String) -> String {
+    if name.is_empty() {
+        format!("#{slot}")
+    } else {
+        name
+    }
+}
+
+/// The host all connections of one client share. It is gone with the last of
+/// them: nothing here acts for a client that left.
+fn join(mine: &mut Option<(u64, Shared)>, number: u64, benches: &Benches) -> Shared {
+    if let Some((n, host)) = mine
+        && *n == number
+    {
+        return host.clone();
+    }
+    let mut benches = lock(benches);
+    benches.retain(|_, host| host.strong_count() > 0);
+    let host = benches
+        .get(&number)
+        .and_then(Shared::upgrade)
+        .unwrap_or_default();
+    benches.insert(number, host.downgrade());
+    *mine = Some((number, host.clone()));
+    host
 }
 
 /// Firmware arriving in pieces, in address order.
@@ -336,7 +448,9 @@ fn write(
     start: Instant,
     events: &Receiver<Event>,
     replies: &Receiver<Reply>,
+    slots: &Slots,
 ) -> io::Result<()> {
+    let translate = |e, start| translate(e, start, slots);
     let mut batch = Vec::new();
     let mut one = Vec::new();
     loop {
@@ -352,7 +466,7 @@ fn write(
             default(PING_EVERY) => Some(Reply::Ping),
         };
         if events.len() > BACKLOG {
-            let dropped = shed(events, start, &mut |r| {
+            let dropped = shed(events, start, slots, &mut |r| {
                 push(out, &mut batch, &mut one, limit, &r)
             })?;
             let text = format!("the network is too slow: {dropped} received frames dropped");
@@ -407,14 +521,15 @@ fn push(
 fn shed(
     events: &Receiver<Event>,
     start: Instant,
+    slots: &Slots,
     keep: &mut dyn FnMut(Reply) -> io::Result<()>,
 ) -> io::Result<u64> {
     let mut dropped = 0;
     for event in events.try_iter().take(events.len()) {
         match event {
-            Event::Rx(..) | Event::Trace { .. } => dropped += 1,
+            Event::Rx(..) | Event::Sent(..) | Event::Trace { .. } => dropped += 1,
             other => {
-                if let Some(r) = translate(other, start) {
+                if let Some(r) = translate(other, start, slots) {
                     keep(r)?;
                 }
             }
@@ -423,7 +538,7 @@ fn shed(
     Ok(dropped)
 }
 
-fn translate(event: Event, start: Instant) -> Option<Reply> {
+fn translate(event: Event, start: Instant, slots: &Slots) -> Option<Reply> {
     let micros = |at: Instant| at.saturating_duration_since(start).as_micros() as u64;
     Some(match event {
         Event::Rx(frame, at) => Reply::Rx {
@@ -445,12 +560,49 @@ fn translate(event: Event, start: Instant) -> Option<Reply> {
             tx_errors: s.tx_errors,
             tx_echo: s.tx_echo,
             rx: s.rx,
-            cyclic: s
-                .cyclic
-                .iter()
-                .filter_map(|(slot, n)| Some((slot.parse().ok()?, *n)))
-                .collect(),
+            cyclic: {
+                let slots = lock(slots);
+                s.cyclic
+                    .iter()
+                    .filter_map(|(name, n)| Some((*slots.get(name)?, *n)))
+                    .collect()
+            },
         },
+        Event::Sent(frame, at) => Reply::Sent {
+            at: micros(at),
+            frame,
+        },
+        Event::Value {
+            message,
+            signal,
+            value,
+        } => Reply::Value {
+            message,
+            signal,
+            value,
+        },
+        Event::Cyclic { message, armed } => {
+            let mut slots = lock(slots);
+            let known = slots.get(&message).copied();
+            // The client counts up from 0, so these do not meet.
+            let slot = known.unwrap_or_else(|| {
+                let taken = |n| slots.values().any(|s| *s == n);
+                (RULE_SLOTS..u16::MAX)
+                    .find(|n| !taken(*n))
+                    .unwrap_or(u16::MAX)
+            });
+            if armed.is_some() {
+                slots.insert(message.clone(), slot);
+            } else {
+                slots.remove(&message);
+            }
+            Reply::Cyclic {
+                slot,
+                name: message,
+                armed,
+            }
+        }
+        Event::Fired { rule, count } => Reply::Fired { rule, count },
         Event::Flash(p) => Reply::Flash(p),
         Event::FlashDone(r) => {
             tracing::info!("flash finished: {r:?}");
@@ -629,6 +781,116 @@ mod tests {
         });
     }
 
+    /// Two channels of one client: the rules run here, so a frame crosses from
+    /// one to the other without going through the client.
+    #[test]
+    fn rules_across_two_channels_run_at_the_server() {
+        let server = start(None);
+        let nets = [App::connect(server), App::connect(server)];
+        for app in &nets {
+            app.wait("a server that runs rules", |e| match e {
+                Event::Connected { rules, .. } => rules.then_some(()),
+                _ => None,
+            });
+        }
+        let demo = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/demo.dbc");
+        let db = toucanet::dbc::load::load(demo.as_ref()).unwrap();
+        let text = r#"
+            [[rule]]
+            name = "mirror"
+            on = [{ channel = "A", message = "MotorStatus" }]
+            then = [{ action = "mirror", channel = "B" }]
+
+            [[rule]]
+            name = "answer"
+            on = [{ channel = "B", message = "MotorStatus" }]
+            then = [
+              { action = "cyclic", channel = "A", message = "MotorCommand", period_ms = 10, set = { speedLimit = { channel = "B", message = "MotorStatus", signal = "speed", scale = 2 } } },
+            ]
+        "#;
+        let mut rules = toucanet::rules::load::parse(text).unwrap();
+        // The second is about what reached B, which the mirror's own frame does
+        // on a loopback; that one is an echo, so ask for the value instead.
+        rules[1].on.clear();
+        rules[1].all = vec![toucanet::rules::Condition {
+            channel: "B".into(),
+            message: "MotorStatus".into(),
+            signal: "speed".into(),
+            value: 21.0,
+            ..Default::default()
+        }];
+        let ship = |rev, count: usize| {
+            let values = Default::default();
+            let list = rules.iter().take(count).enumerate();
+            let list: Vec<_> = list.map(|(i, r)| (i as u16 + 5, r)).collect();
+            let doc = ship::write(rev, &[("A", &db, &values), ("B", &db, &values)], &list);
+            for (app, name) in nets.iter().zip(["A", "B"]) {
+                app.send(Command::Rules {
+                    bench: 99,
+                    channel: name.into(),
+                    doc: doc.as_str().into(),
+                });
+            }
+        };
+        ship(2, 2);
+        ship(1, 0); // overtaken on the way: ignored
+
+        let mut values = HashMap::from([("speed".to_string(), 21.0)]);
+        let msg = db
+            .messages
+            .iter()
+            .find(|m| m.name == "MotorStatus")
+            .unwrap();
+        for s in &msg.signals {
+            values.entry(s.name.clone()).or_insert(0.0);
+        }
+        let data = toucanet::dbc::codec::encode(msg, &values).unwrap();
+        // Until both have joined, nothing answers; so say it more than once.
+        let frame = Command::Send {
+            id: msg.id,
+            data: Payload::new(&data),
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "never mirrored");
+            nets[0].send(frame.clone());
+            let got = nets[1].events.recv_timeout(Duration::from_millis(100));
+            if matches!(got, Ok(Event::Sent(..))) {
+                break;
+            }
+        }
+        nets[1].wait("the frame on B", |e| {
+            matches!(e, Event::Rx(f, _) if f.id == msg.id).then_some(())
+        });
+        let (mut fired, mut armed) = (false, false);
+        nets[0].wait("what the rules did", |e| {
+            match e {
+                Event::Fired { rule: 5, count } => fired |= *count > 0,
+                Event::Cyclic { message, armed: a } => {
+                    armed |= message == "MotorCommand" && a.is_some();
+                }
+                _ => {}
+            }
+            (fired && armed).then_some(())
+        });
+        let command = nets[0].wait("the periodic answer on A", |e| match e {
+            Event::Rx(f, _) if f.id == id(0x100) => Some(*f),
+            _ => None,
+        });
+        assert_eq!(command.data[4..6], 42u16.to_le_bytes());
+
+        // A stop from the client reaches what a rule started.
+        nets[0].send(Command::ClearCyclic("MotorCommand".into()));
+        std::thread::sleep(Duration::from_millis(100));
+        while nets[0].events.try_recv().is_ok() {}
+        std::thread::sleep(Duration::from_millis(100));
+        let still = nets[0]
+            .events
+            .try_iter()
+            .any(|e| matches!(e, Event::Rx(f, _) if f.id == id(0x100)));
+        assert!(!still, "the periodic send went on");
+    }
+
     #[test]
     fn without_the_key_nothing_is_served() {
         let app = App::connect(start(Some(Key::generate())));
@@ -712,7 +974,7 @@ mod tests {
         let server_key = key.clone();
         let over = std::thread::spawn(move || {
             let (out, incoming) = channel::accept(listener.accept().unwrap().0, &server_key)?;
-            session(out, incoming, "bench")
+            session(out, incoming, "bench", &Benches::default())
         });
 
         let (mut out, mut incoming) =
@@ -731,6 +993,7 @@ mod tests {
             },
             Request::SetCyclic {
                 slot: 1,
+                name: String::new(),
                 period: Duration::from_millis(5),
                 id: id(1),
                 data: Payload::new(&[1]),

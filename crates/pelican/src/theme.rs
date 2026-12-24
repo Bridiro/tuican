@@ -65,6 +65,13 @@ pub fn series(i: usize) -> Hsla {
     rgb(SERIES[i % SERIES.len()]).into()
 }
 
+/// Colours a channel can have. No red: that means trouble.
+pub const CHANNELS: [u32; 6] = [0x5b9bff, 0x2fc58c, 0xf0b44c, 0xd98cf2, 0x4cd3e0, 0xfb923c];
+
+pub fn channel(i: usize) -> Hsla {
+    rgb(CHANNELS[i % CHANNELS.len()]).into()
+}
+
 pub fn pal(cx: &App) -> Pal {
     *cx.global::<Pal>()
 }

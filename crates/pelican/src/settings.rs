@@ -1,36 +1,58 @@
-//! What pelican remembers between runs: the last adapter, DBC and rules
-//! file, and the flash form. Its own file, so it never fights tuican's.
+//! What pelican remembers between runs: its channels (adapter, DBC files,
+//! transmit list), the rules file, and the flash form. Its own file, so it
+//! never fights tuican's.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use toucanet::transport::TransportSpec;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub interface: Option<TransportSpec>,
-    pub bitrate: u32,
-    pub data_bitrate: Option<u32>,
-    pub dbc: Option<PathBuf>,
     pub rules: Option<PathBuf>,
-    /// Messages on the transmit list, by name.
-    pub transmit: Vec<String>,
     pub flash: toucanet::flash::Settings,
+    pub channels: Vec<ChannelSettings>,
 }
 
-impl Default for Settings {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelSettings {
+    pub name: String,
+    /// An index into [`crate::theme::CHANNELS`].
+    pub color: usize,
+    pub bitrate: u32,
+    pub data_bitrate: Option<u32>,
+    /// The files describing this network, read as one.
+    pub dbc: Vec<PathBuf>,
+    /// Messages on the transmit list, by name.
+    pub transmit: Vec<String>,
+    pub interface: Option<TransportSpec>,
+}
+
+impl Default for ChannelSettings {
     fn default() -> Self {
         Self {
-            interface: None,
+            name: "CAN 1".into(),
+            color: 0,
             bitrate: 500_000,
             data_bitrate: None,
-            dbc: None,
-            rules: None,
+            dbc: Vec::new(),
             transmit: Vec::new(),
-            flash: toucanet::flash::Settings::default(),
+            interface: None,
         }
     }
+}
+
+/// The settings of a pelican that had one channel, all at the top level.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OneChannel {
+    interface: Option<TransportSpec>,
+    bitrate: Option<u32>,
+    data_bitrate: Option<u32>,
+    dbc: Option<PathBuf>,
+    transmit: Vec<String>,
 }
 
 impl Settings {
@@ -40,10 +62,26 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        Self::path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| toml::from_str(&s).ok())
-            .unwrap_or_default()
+        let text = Self::path().and_then(|p| std::fs::read_to_string(p).ok());
+        Self::parse(&text.unwrap_or_default())
+    }
+
+    /// Always with at least one channel.
+    fn parse(text: &str) -> Self {
+        let mut s: Self = toml::from_str(text).unwrap_or_default();
+        if s.channels.is_empty() {
+            let old: OneChannel = toml::from_str(text).unwrap_or_default();
+            let new = ChannelSettings::default();
+            s.channels.push(ChannelSettings {
+                interface: old.interface,
+                bitrate: old.bitrate.unwrap_or(new.bitrate),
+                data_bitrate: old.data_bitrate,
+                dbc: old.dbc.into_iter().collect(),
+                transmit: old.transmit,
+                ..new
+            });
+        }
+        s
     }
 
     /// Best effort: losing a remembered path is not worth an error dialog.
@@ -64,12 +102,51 @@ impl Settings {
         }
     }
 
-    /// Where a new rules file goes: beside the DBC, where discovery looks.
+    /// Where a new rules file goes: beside the first DBC, where discovery looks.
     pub fn default_rules_path(&self) -> PathBuf {
-        self.dbc
-            .as_deref()
-            .and_then(Path::parent)
-            .map(|d| d.join(toucanet::rules::load::DEFAULT_NAME))
-            .unwrap_or_else(|| PathBuf::from(toucanet::rules::load::DEFAULT_NAME))
+        let name = toucanet::rules::load::DEFAULT_NAME;
+        self.channels
+            .iter()
+            .find_map(|c| c.dbc.first()?.parent())
+            .map_or_else(|| PathBuf::from(name), |d: &Path| d.join(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_from_before_channels_still_count() {
+        let s = Settings::parse(
+            "bitrate = 250000\ndbc = \"/x/car.dbc\"\nrules = \"/x/r.toml\"\ntransmit = [\"Motor\"]\n[interface]\nkind = \"virtual\"\n",
+        );
+        assert_eq!(s.rules, Some("/x/r.toml".into()));
+        let c = &s.channels[0];
+        assert_eq!((c.bitrate, &*c.dbc), (250_000, &["/x/car.dbc".into()][..]));
+        assert_eq!(c.transmit, ["Motor"]);
+        assert_eq!(c.interface, Some(TransportSpec::Virtual));
+        assert_eq!(s.channels.len(), 1);
+    }
+
+    #[test]
+    fn several_channels_come_back() {
+        let s = Settings {
+            channels: vec![
+                ChannelSettings {
+                    interface: Some(TransportSpec::Virtual),
+                    ..Default::default()
+                },
+                ChannelSettings {
+                    name: "Body".into(),
+                    color: 1,
+                    dbc: vec!["a.dbc".into(), "b.dbc".into()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let text = toml::to_string_pretty(&s).unwrap();
+        assert_eq!(Settings::parse(&text).channels, s.channels);
     }
 }

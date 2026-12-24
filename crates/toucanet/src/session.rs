@@ -11,17 +11,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Receiver, Sender};
 
 use crate::bus::command::Command;
 use crate::bus::event::{Event, Stats};
 use crate::dbc::{self, Database, MessageDef, codec, mux};
 use crate::flash::{Firmware, Options, Phase, Progress};
 use crate::plot::Plot;
-use crate::rules::{self, Act, RuleSet};
+use crate::rules::engine::{self, Net};
+use crate::rules::host::{Seat, Shared};
+use crate::rules::{self, RuleSet, Source};
 use crate::rx_table::RxTable;
-use crate::transport::Payload;
-use crate::transport::spec::TransportSpec;
+use crate::transport::{Frame, Payload, TransportSpec};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Link {
@@ -51,6 +52,17 @@ pub struct FlashRun {
 }
 
 impl FlashRun {
+    pub fn new(file: String, total: u64) -> Self {
+        Self {
+            file,
+            started: Instant::now(),
+            progress: None,
+            total,
+            result: None,
+            cancelling: false,
+        }
+    }
+
     /// One line on what it is doing, and how far along it is (0..=1) when
     /// that is known.
     pub fn summary(&self) -> (String, Option<f64>) {
@@ -121,7 +133,14 @@ pub struct Session {
     /// One line on what last happened, for a status bar.
     pub status: String,
     pub last_error: Option<String>,
+    /// What rules running next to the bus threads sent here.
+    pub by_rules: RxTable,
+    /// Whether the server this channel is on can run rules itself.
+    pub runs_rules: bool,
     commands: Sender<Command>,
+    /// Those rules, told of everything we send. `None` where the session runs
+    /// its own ([`Self::rules`]).
+    seat: Option<Seat>,
 }
 
 impl Session {
@@ -141,11 +160,26 @@ impl Session {
             logging: None,
             status: "ready".into(),
             last_error: None,
+            by_rules: RxTable::default(),
+            runs_rules: false,
             commands,
+            seat: None,
         }
     }
 
+    /// Run a bus thread of its own, with `host` answering its frames as they
+    /// arrive. Returns the session and the events to feed it.
+    pub fn hosted(host: &Shared, id: u32) -> (Self, Receiver<Event>) {
+        let hosted = Seat::spawn(host, id);
+        let mut session = Self::new(hosted.commands);
+        session.seat = Some(hosted.seat);
+        (session, hosted.events)
+    }
+
     pub fn send(&self, cmd: Command) {
+        if let Some(seat) = &self.seat {
+            seat.on_command(&cmd);
+        }
         let _ = self.commands.send(cmd);
     }
 
@@ -158,8 +192,37 @@ impl Session {
                 {
                     self.plot.record(&row.name, &row.values, at);
                 }
+                if self.rules.rules.iter().any(|r| !r.on.is_empty()) {
+                    self.react(Some(&frame));
+                }
             }
-            Event::Connected { spec, who, resumed } => {
+            Event::Sent(frame, at) => self.by_rules.record(&frame, at, &self.db),
+            Event::Value {
+                message,
+                signal,
+                value,
+            } => {
+                if self.message(&message).is_some() {
+                    self.values_for(&message).insert(signal, value);
+                }
+            }
+            Event::Cyclic { message, armed } => match armed {
+                Some((id, data, period)) => {
+                    self.cyclic
+                        .insert(message, CyclicEntry { id, period, data });
+                }
+                None => {
+                    self.cyclic.remove(&message);
+                }
+            },
+            Event::Fired { .. } => {}
+            Event::Connected {
+                spec,
+                who,
+                resumed,
+                rules,
+            } => {
+                self.runs_rules = rules;
                 self.link = Link::Up;
                 self.link_label = who.clone();
                 self.status = if resumed {
@@ -227,12 +290,19 @@ impl Session {
     /// Swap the loaded file. On failure the old database stays live, so a typo
     /// cannot leave you with nothing loaded. Returns whether it loaded.
     pub fn load_dbc(&mut self, path: &Path) -> bool {
-        match dbc::load::load(path) {
-            Ok(db) => {
+        self.load_dbcs(&[path.to_path_buf()])
+    }
+
+    /// The same with several files describing one network.
+    pub fn load_dbcs(&mut self, paths: &[PathBuf]) -> bool {
+        let files: anyhow::Result<Vec<Database>> =
+            paths.iter().map(|p| dbc::load::load(p)).collect();
+        match files {
+            Ok(files) => {
+                let db = Database::merge(files);
                 let count = db.messages.len();
-                self.db = Arc::new(db);
                 self.values.clear(); // signal edits belonged to the old file
-                self.rx.redecode(&self.db); // keep the counters, redo the names
+                self.set_db(Arc::new(db));
                 // Rule names were validated against the old database.
                 if let Some(rules) = self.rules.path.clone() {
                     self.load_rules(&rules);
@@ -244,6 +314,21 @@ impl Session {
                 self.fail(format!("{e:#}"));
                 false
             }
+        }
+    }
+
+    /// Read everything with another database, keeping the counters.
+    pub fn set_db(&mut self, db: Arc<Database>) {
+        self.db = db;
+        self.rx.redecode(&self.db);
+        self.by_rules.redecode(&self.db);
+    }
+
+    /// A signal as it stands, received or as we send it.
+    pub fn reading(&self, source: Source, message: &str, signal: &str) -> Option<f64> {
+        match source {
+            Source::Rx => self.rx.signal(message, signal),
+            Source::Tx => self.values.get(message)?.get(signal).copied(),
         }
     }
 
@@ -274,6 +359,11 @@ impl Session {
     /// Set one signal we send, and push it into a running periodic send.
     pub fn set_signal(&mut self, message: &str, signal: &str, value: f64) {
         self.values_for(message).insert(signal.to_string(), value);
+        self.send(Command::Value {
+            message: message.to_string(),
+            signal: signal.to_string(),
+            value,
+        });
         self.rearm_cyclic(message);
     }
 
@@ -380,6 +470,9 @@ impl Session {
     pub fn shutdown(&self) {
         self.send(Command::ClearAllCyclic);
         self.send(Command::Shutdown);
+        if let Some(seat) = &self.seat {
+            seat.leave();
+        }
     }
 
     // ---- rules --------------------------------------------------------
@@ -387,7 +480,7 @@ impl Session {
     /// Load a rules file, replacing whatever was loaded. A failure leaves the
     /// previous set in place. Returns whether it loaded.
     pub fn load_rules(&mut self, path: &Path) -> bool {
-        match rules::load::load(path, &self.db) {
+        match rules::load::load(path, &[("", &self.db)]) {
             Ok(set) => {
                 let count = set.rules.len();
                 let warnings = set.warnings.clone();
@@ -421,16 +514,7 @@ impl Session {
         if !self.load_rules(path) {
             return false;
         }
-        for r in &mut self.rules.rules {
-            if let Some(o) = old
-                .iter()
-                .find(|o| o.name == r.name && o.summary() == r.summary())
-            {
-                r.fired = o.fired;
-                r.last_fired = o.last_fired;
-                r.holding = o.holding;
-            }
-        }
+        self.rules.keep_state(&old);
         self.status = format!(
             "saved {} rules to {}",
             self.rules.rules.len(),
@@ -454,65 +538,24 @@ impl Session {
         );
     }
 
-    /// Evaluate the rules and apply what fires.
-    ///
-    /// Repeats until nothing new fires, so a rule that reacts to a signal
-    /// another rule just set runs in the same tick rather than a frame later.
+    /// Evaluate the rules waiting for a value, and do what they say.
     pub fn run_rules(&mut self) {
-        // Nothing may join the bus while a board is being flashed.
-        if self.rules.is_empty() || self.flashing() {
-            return;
-        }
-        for pass in 0..rules::MAX_PASSES {
-            let fired = self.rules.pass(&self.rx, &self.values);
-            if fired.is_empty() {
-                self.rules.looped = false;
-                return;
-            }
-            for (name, actions) in fired {
-                for act in actions {
-                    self.apply_act(&name, &act);
-                }
-            }
-            if pass + 1 == rules::MAX_PASSES {
-                // A cycle in the graph. Say so once rather than spin forever.
-                if !self.rules.looped {
-                    self.last_error = Some(format!(
-                        "rules did not settle after {} passes; check for a loop",
-                        rules::MAX_PASSES
-                    ));
-                }
-                self.rules.looped = true;
-            }
-        }
+        self.react(None);
     }
 
-    pub fn apply_act(&mut self, rule: &str, act: &Act) {
-        let done = match act {
-            Act::Set {
-                message,
-                signal,
-                value,
-            } => {
-                self.set_signal(message, signal, *value);
-                true
+    fn react(&mut self, arrived: Option<&Frame>) {
+        let mut set = std::mem::take(&mut self.rules);
+        let mut nets = [Net {
+            name: "",
+            session: self,
+        }];
+        for (_, event) in engine::run(&mut set, &mut nets, arrived.map(|f| (0, f))) {
+            // The rest the session already did itself.
+            if matches!(event, Event::Sent(..)) {
+                self.on_event(event);
             }
-            Act::Send { message } => match self.encode_named(message) {
-                Some((id, data)) => {
-                    self.send(Command::Send { id, data });
-                    true
-                }
-                None => false,
-            },
-            Act::Cyclic { message, period_ms } => {
-                *period_ms > 0.0
-                    && self.start_cyclic(message, Duration::from_secs_f64(period_ms / 1000.0))
-            }
-            Act::Stop { message } => self.stop_cyclic(message),
-        };
-        if done {
-            self.status = format!("{rule}: {}", act.describe());
         }
+        self.rules = set;
     }
 
     // ---- flashing -----------------------------------------------------
@@ -522,14 +565,7 @@ impl Session {
     }
 
     pub fn start_flash(&mut self, file: String, firmware: Firmware, options: Options) {
-        self.flash = Some(FlashRun {
-            file,
-            started: Instant::now(),
-            progress: None,
-            total: firmware.total(),
-            result: None,
-            cancelling: false,
-        });
+        self.flash = Some(FlashRun::new(file, firmware.total()));
         self.status = "flashing".into();
         self.last_error = None;
         self.send(Command::Flash {
@@ -576,7 +612,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules::{Condition, Op, Rule, Source};
+    use crate::rules::{Act, Condition, Do, Rule, Value};
 
     fn session() -> Session {
         let (tx, _rx) = crossbeam_channel::unbounded();
@@ -585,26 +621,18 @@ mod tests {
 
     fn flip(name: &str, from: f64, to: f64) -> Rule {
         Rule {
-            name: name.into(),
-            enabled: true,
             all: vec![Condition {
                 source: Source::Tx,
                 message: "M".into(),
                 signal: "a".into(),
-                op: Op::Eq,
                 value: from,
-                seen: None,
+                ..Default::default()
             }],
-            any: Vec::new(),
-            then: vec![Act::Set {
-                message: "M".into(),
-                signal: "a".into(),
-                value: to,
+            then: vec![Act {
+                set: vec![("a".into(), Value::Fixed(to))],
+                ..Act::new(Do::Set, "", "M")
             }],
-            fired: 0,
-            last_fired: None,
-            warning: None,
-            holding: false,
+            ..Rule::new(name)
         }
     }
 
