@@ -1,5 +1,5 @@
 //! The window: a top bar (brand, channels, record, command search), a
-//! sidebar (pages, channels, what we transmit, rules), the page, and a status
+//! sidebar (pages, what we transmit, rules), the page, and a status
 //! bar. Each page draws its own main area and right-hand column.
 
 use std::path::PathBuf;
@@ -283,7 +283,6 @@ impl Workspace {
             .iter()
             .map(|c| self.chip(c, narrow, cx))
             .collect();
-        let several = bench.several();
 
         let record = Button::new("record")
             .small()
@@ -338,18 +337,13 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .pr_3()
-                .child(
-                    div()
-                        .flex_none()
-                        .when(!several, |d| d.flex_1())
-                        .flex()
-                        .child(brand),
-                )
+                .child(div().flex_none().child(brand))
                 .child(
                     div()
                         .id("channels")
+                        .flex_1()
                         .min_w_0()
-                        .when(several, |d| d.flex_1().pl_5())
+                        .pl_5()
                         .overflow_x_scroll()
                         .flex()
                         .items_center()
@@ -360,19 +354,17 @@ impl Workspace {
                                 .small()
                                 .ghost()
                                 .icon(IconName::Plus)
-                                .when(!narrow && several, |b| b.label("Channel"))
+                                .when(!narrow, |b| b.label("Channel"))
                                 .tooltip("Add a channel: another adapter with its own DBC files")
                                 .on_click(cx.listener(|this, _, w, cx| this.add_channel(w, cx))),
                         ),
                 )
                 .child(
                     div()
-                        .when(!several, |d| d.flex_1())
                         .flex_none()
                         .pl_3()
                         .flex()
                         .items_center()
-                        .justify_end()
                         .gap_2()
                         .child(record)
                         .child(search)
@@ -399,14 +391,16 @@ impl Workspace {
         } else {
             link_text(c)
         };
+        let files: Vec<_> = c.cfg.dbc.iter().map(|f| ui::file_name(f)).collect();
+        let dbc = if files.is_empty() {
+            "no DBC yet".into()
+        } else {
+            files.join(", ")
+        };
         let entity = cx.entity().downgrade();
         let connect = self.connect.clone();
         Popover::new(("channel", id as usize))
-            .anchor(if several {
-                Anchor::TopLeft
-            } else {
-                Anchor::TopCenter
-            })
+            .anchor(Anchor::TopLeft)
             .open(self.connect_open == Some(id))
             .on_open_change(move |open, window, cx| {
                 let open = *open;
@@ -435,11 +429,7 @@ impl Workspace {
                         (false, true) => 300.,
                         (false, false) => 440.,
                     }))
-                    .tooltip(if several {
-                        link_text(c)
-                    } else {
-                        "Adapter, bit rate and DBC files (⇧⌘K)".into()
-                    })
+                    .tooltip(format!("{} · {dbc}", link_text(c)))
                     .child(
                         div()
                             .flex()
@@ -540,8 +530,7 @@ impl Workspace {
             .border_color(p.line)
             .child(nav)
             .when(!narrow, |d| {
-                d.child(self.channel_list(&p, cx))
-                    .child(self.transmit_list(&p, cx))
+                d.child(self.transmit_list(&p, cx))
                     .child(self.rules_file(&p, cx))
             })
     }
@@ -651,79 +640,6 @@ impl Workspace {
                         }),
                 )
             })
-            .children(rows)
-    }
-
-    /// Each network and the files describing it.
-    fn channel_list(&self, p: &Pal, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows: Vec<_> = self
-            .bench
-            .read(cx)
-            .channels
-            .iter()
-            .map(|c| {
-                let id = c.id;
-                let files: Vec<String> = c.cfg.dbc.iter().map(|f| ui::file_name(f)).collect();
-                let none = files.is_empty();
-                div()
-                    .id(("net", id as usize))
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(p.p2))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(ui::chan_dot(c, cx))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(c.cfg.name.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .pl_4()
-                            .text_xs()
-                            .truncate()
-                            .text_color(p.dim)
-                            .child(if none {
-                                "No DBC yet".to_string()
-                            } else {
-                                files.join(", ")
-                            }),
-                    )
-                    .on_click(cx.listener(move |this, _, w, cx| this.open_channel(id, w, cx)))
-            })
-            .collect();
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pl_2p5()
-                    .child(ui::section("Channels", cx))
-                    .child(
-                        Button::new("add-net")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Plus)
-                            .tooltip("Add a channel")
-                            .on_click(cx.listener(|this, _, w, cx| this.add_channel(w, cx))),
-                    ),
-            )
             .children(rows)
     }
 
