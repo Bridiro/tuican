@@ -1,6 +1,6 @@
 [package]
 name = "toucanet"
-description = "The CAN engine behind tuican and pelican: adapters, DBC decoding, rules, logging, replay and OpenBLT flashing"
+description = "The CAN engine behind tuican and Pelican: adapters, DBC decoding, rules, logging, replay and OpenBLT flashing"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

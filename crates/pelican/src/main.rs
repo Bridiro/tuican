@@ -1,4 +1,4 @@
-//! pelican: a desktop CAN bench on the toucanet engine.
+//! Pelican: a desktop CAN bench on the toucanet engine.
 //!
 //! One [`bench::Bench`] entity owns a channel for each network and is fed by
 //! their bus threads; every view reads it and asks it to act. The pages are gpui
@@ -82,7 +82,7 @@ fn main() {
 
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
             let mut titlebar = TitleBar::title_bar_options();
-            titlebar.title = Some("pelican".into());
+            titlebar.title = Some("Pelican".into());
             titlebar.traffic_light_position = Some(gpui::point(px(14.), px(BAR_H / 2. - 7.)));
             cx.open_window(
                 WindowOptions {
@@ -157,7 +157,7 @@ fn bind_keys(cx: &mut App) {
 
 fn menus() -> Vec<Menu> {
     vec![
-        Menu::new("pelican").items([MenuItem::action("Quit pelican", Quit)]),
+        Menu::new("Pelican").items([MenuItem::action("Quit Pelican", Quit)]),
         Menu::new("File").items([
             MenuItem::action("Add DBC…", OpenDbc),
             MenuItem::action("Open Rules…", OpenRules),

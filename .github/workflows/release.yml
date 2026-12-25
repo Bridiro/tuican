@@ -62,7 +62,7 @@ jobs:
             target: aarch64-apple-darwin
             os: macos-latest
             build-tool: cargo
-          # pelican: macOS (also as a .app, below) and x86_64 Linux. No ARM
+          # Pelican: macOS (also as a .app, below) and x86_64 Linux. No ARM
           # Linux build. Linux is built natively on the oldest runner rather
           # than through Zig, because gpui links the desktop libraries, so
           # the glibc floor is that runner's (2.35).
@@ -142,12 +142,12 @@ jobs:
 
       # The same binary as a double-clickable app with its icon. Unsigned:
       # the first launch needs right-click > Open.
-      - name: pelican.app
+      - name: Pelican.app
         if: matrix.bin == 'pelican' && runner.os == 'macOS'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          app=pelican.app
+          app=Pelican.app
           mkdir -p $app/Contents/MacOS $app/Contents/Resources pelican.iconset
           cp target/${{ matrix.target }}/release/pelican $app/Contents/MacOS/
           sed "s/VERSION/${GITHUB_REF_NAME#v}/" crates/pelican/assets/Info.plist > $app/Contents/Info.plist

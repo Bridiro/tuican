@@ -1,6 +1,6 @@
 # The telecan protocol, version 1
 
-How a client (tuican, pelican) uses CAN interfaces on another machine. The
+How a client (tuican, Pelican) uses CAN interfaces on another machine. The
 server is `telecan` on a Raspberry Pi or a PC today; it is kept small enough
 for a microcontroller to implement, and
 [`embedded/telecan.h`](embedded/telecan.h) sketches a C library for that.

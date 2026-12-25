@@ -13,7 +13,7 @@ tuican has siblings in this repository, built on the same engine:
 | <img src="assets/logo.png" width="32" alt=""> | [`tuican`](crates/tuican) | this terminal bench |
 | <img src="assets/pelican.png" width="32" alt=""> | [`pelican`](crates/pelican) | the same bench as a desktop app: several channels at once, plots, and a visual editor for rules |
 | <img src="assets/toucanet.png" width="32" alt=""> | [`toucanet`](crates/toucanet) | the engine both use: adapters, DBC, rules, logging, replay, OpenBLT flashing |
-| | [`telecan`](crates/telecan) | a server that lends a machine's adapters to tuican and pelican over the network, encrypted; made for a Raspberry Pi next to the board |
+| | [`telecan`](crates/telecan) | a server that lends a machine's adapters to tuican and Pelican over the network, encrypted; made for a Raspberry Pi next to the board |
 
 DBCs, rules files and logs work the same in both apps.
 
@@ -200,7 +200,7 @@ then = [
 ]
 ```
 
-[pelican](crates/pelican) opens several channels at once. There, `channel =
+[Pelican](crates/pelican) opens several channels at once. There, `channel =
 "Dash"` beside any `message` says which network it is on, and `mirror` passes a
 message on to another one. tuican has one channel, so it flags rules that name
 another.
@@ -319,7 +319,7 @@ Run [telecan](crates/telecan) on the machine that has the adapter and choose
 server is then listed with your own interfaces, and choosing it lists what it
 has. Everything works as with a local adapter, and periodic sends and flashing
 are timed over there, so the network does not disturb them. In tuican, rules run
-here, so they react a network round trip later; pelican runs them at the server.
+here, so they react a network round trip later; Pelican runs them at the server.
 From the command line:
 
 ```
@@ -330,7 +330,7 @@ tuican flash app.srec --server pi.example.org --channel can0
 
 `--channel` is the interface's name, such as `can0` or `virtual`. The keys are
 kept in `toucanet/servers.toml` under your platform's config directory, which
-pelican reads too.
+Pelican reads too.
 
 ### Several channels, several instances
 

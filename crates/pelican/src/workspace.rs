@@ -274,7 +274,7 @@ impl Workspace {
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(13.5))
-                        .child("pelican"),
+                        .child("Pelican"),
                 )
             });
 

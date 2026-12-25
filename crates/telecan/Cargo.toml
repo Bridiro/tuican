@@ -1,6 +1,6 @@
 [package]
 name = "telecan"
-description = "Puts a machine's CAN adapters on the network for tuican and pelican, encrypted, behaving as if they were local"
+description = "Puts a machine's CAN adapters on the network for tuican and Pelican, encrypted, behaving as if they were local"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

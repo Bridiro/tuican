@@ -135,7 +135,7 @@ fn list(out: &mut String, key: &str, items: Vec<String>) {
 
 pub fn to_toml(rules: &[Rule]) -> String {
     let mut out = String::from(
-        "# Reaction rules, edited in tuican (F6) or pelican (Rules tab); see\n\
+        "# Reaction rules, edited in tuican (F6) or Pelican (Rules tab); see\n\
          # examples/demo.rules.toml in the repository for the full syntax.\n",
     );
     for rule in rules {

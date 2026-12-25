@@ -1,6 +1,6 @@
 # Installed by `sudo telecan install`, which adds the options given to it.
 [Unit]
-Description=CAN adapters for tuican and pelican over the network
+Description=CAN adapters for tuican and Pelican over the network
 After=network.target
 
 [Service]

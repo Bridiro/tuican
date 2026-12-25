@@ -287,7 +287,7 @@ impl App {
                     Do::Stop => (Kind::Stop, 0.0),
                     Do::Mirror => {
                         self.session.status =
-                            "a mirror needs several channels: edit it in pelican".into();
+                            "a mirror needs several channels: edit it in Pelican".into();
                         return;
                     }
                 };

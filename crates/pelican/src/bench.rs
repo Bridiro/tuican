@@ -47,7 +47,7 @@ pub enum BenchEvent {
 
 /// One network: an adapter, the files describing it, and what goes on there.
 pub struct Channel {
-    /// Stable while pelican runs, whatever the channel is called.
+    /// Stable while Pelican runs, whatever the channel is called.
     pub id: u32,
     pub cfg: ChannelSettings,
     pub session: Session,
@@ -111,7 +111,7 @@ pub struct Bench {
     pub log_started: Option<Instant>,
     /// Runs the rules of this computer.
     host: Shared,
-    /// What this pelican goes by on a server, for all its connections.
+    /// What this Pelican goes by on a server, for all its connections.
     number: u64,
     /// Counts what was handed out, so a server ignores what got overtaken.
     rev: u32,
@@ -255,7 +255,7 @@ impl Channel {
 }
 
 impl Bench {
-    /// `files` are what pelican was opened with: DBC files, a rules file, a
+    /// `files` are what Pelican was opened with: DBC files, a rules file, a
     /// candump `.log` to replay. They win over what the last run left.
     pub fn new(files: Vec<PathBuf>, cx: &mut Context<Self>) -> Self {
         let pump = cx.spawn(async move |this, cx| {

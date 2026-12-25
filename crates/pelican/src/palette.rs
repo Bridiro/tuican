@@ -1,4 +1,4 @@
-//! ⌘K: one search box over everything pelican can do, built fresh from the
+//! ⌘K: one search box over everything Pelican can do, built fresh from the
 //! current state each time it opens (connect, pages, every message to select
 //! or send, every signal to plot, every rule to switch).
 

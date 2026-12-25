@@ -1,10 +1,10 @@
 <p align="center">
   <img src="https://raw.githubusercontent.com/Bridiro/tuican/master/assets/pelican.png" width="112" alt="">
 </p>
-<h1 align="center">pelican</h1>
+<h1 align="center">Pelican</h1>
 <p align="center">A desktop CAN bench: send, watch, plot, flash, and wire up rules across several networks.</p>
 
-pelican is the windowed sibling of [tuican](https://crates.io/crates/tuican),
+Pelican is the windowed sibling of [tuican](https://crates.io/crates/tuican),
 on the same engine ([toucanet](https://crates.io/crates/toucanet)), so DBCs,
 rules files and candump logs work the same in both. It is built with
 [gpui](https://crates.io/crates/gpui) and
@@ -63,7 +63,7 @@ as `.bak`. The format is tuican's, described
 
 When all the networks of a rule are on one [telecan](https://crates.io/crates/telecan)
 server, the rule runs there, so the network adds no delay. Otherwise it runs on
-this computer; the top of the editor says which. Either way it stops when pelican
+this computer; the top of the editor says which. Either way it stops when Pelican
 does.
 
 If two adapters are plugged into the same physical bus, do not mirror both ways
@@ -71,7 +71,7 @@ between them: each would send the other's frames back forever.
 
 ## Install
 
-Releases carry `pelican.app` for macOS (unsigned: the first time, right-click
+Releases carry `Pelican.app` for macOS (unsigned: the first time, right-click
 it and choose Open) and an x86_64 Linux build with a desktop entry and icon:
 
 ```
@@ -97,7 +97,7 @@ sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
     libx11-xcb-dev libfontconfig-dev libvulkan-dev
 ```
 
-pelican runs on macOS and Linux.
+Pelican runs on macOS and Linux.
 
 ## Keys
 

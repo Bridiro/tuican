@@ -1,4 +1,4 @@
-//! telecan: a machine's CAN adapters, for tuican and pelican elsewhere.
+//! telecan: a machine's CAN adapters, for tuican and Pelican elsewhere.
 
 mod server;
 mod service;
@@ -14,7 +14,7 @@ use toucanet::remote::{Address, Key, PORT, servers, with_port};
 #[derive(Parser)]
 #[command(
     name = "telecan",
-    about = "Serves this machine's CAN adapters to tuican and pelican over the network.",
+    about = "Serves this machine's CAN adapters to tuican and Pelican over the network.",
     version
 )]
 struct Cli {
@@ -39,7 +39,7 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Print the address to paste into tuican or pelican. It contains the key.
+    /// Print the address to paste into tuican or Pelican. It contains the key.
     Key {
         /// Make a new key first, locking out everyone who has the old one
         /// once the server is restarted.
@@ -90,7 +90,7 @@ fn main() -> anyhow::Result<()> {
             service::install(args.listen, args.port, args.name.as_deref())?;
             let key = load_key(Path::new(service::KEY))?;
             println!("telecan is running, and will start with this machine.\n");
-            println!("Paste this into tuican or pelican (it contains the key):\n");
+            println!("Paste this into tuican or Pelican (it contains the key):\n");
             println!("  {}\n", address(key, args.port).to_url());
             println!("`sudo telecan key` shows it again, `journalctl -u telecan` what it does.");
             return Ok(());
@@ -122,7 +122,7 @@ fn main() -> anyhow::Result<()> {
     tracing::info!("listening on {}", listener.local_addr()?);
     // Not when output is collected: a log is no place for the key.
     if tty {
-        eprintln!("\nPaste this into tuican or pelican (it contains the key):\n");
+        eprintln!("\nPaste this into tuican or Pelican (it contains the key):\n");
         eprintln!("  {}\n", address(key.clone(), args.port).to_url());
         eprintln!("From outside this network, put its public name in place of the address.\n");
     } else {

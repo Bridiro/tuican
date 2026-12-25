@@ -1,4 +1,4 @@
-//! pelican's look: a dark, quiet palette with one blue accent, applied to
+//! Pelican's look: a dark, quiet palette with one blue accent, applied to
 //! gpui-component's theme so its inputs, selects and buttons match the
 //! hand-drawn parts (tables, graph, charts) that read [`Pal`].
 
@@ -76,7 +76,7 @@ pub fn pal(cx: &App) -> Pal {
     *cx.global::<Pal>()
 }
 
-/// Dark mode with pelican's colours on top.
+/// Dark mode with Pelican's colours on top.
 pub fn apply(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     let p = Pal::default();

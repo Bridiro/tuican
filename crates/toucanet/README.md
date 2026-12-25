@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/Bridiro/tuican/master/assets/toucanet.png" width="112" alt="">
 </p>
 <h1 align="center">toucanet</h1>
-<p align="center">The CAN engine behind <a href="https://crates.io/crates/tuican">tuican</a> and <a href="https://crates.io/crates/pelican">pelican</a>.</p>
+<p align="center">The CAN engine behind <a href="https://crates.io/crates/tuican">tuican</a> and <a href="https://crates.io/crates/pelican">Pelican</a>.</p>
 
 A library that does everything those two apps do, without drawing anything:
 

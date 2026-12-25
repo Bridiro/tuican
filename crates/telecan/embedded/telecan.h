@@ -2,7 +2,7 @@
  * telecan.h - a telecan server for microcontrollers. API DRAFT, NOT IMPLEMENTED.
  *
  * Makes a device with a CAN controller and a network show up in tuican and
- * pelican like an adapter plugged into the computer. What goes over the wire is
+ * Pelican like an adapter plugged into the computer. What goes over the wire is
  * in ../PROTOCOL.md.
  *
  * How it is meant to fit into a firmware (an ESP32 with TWAI, an STM32 with a

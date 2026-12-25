@@ -1,4 +1,4 @@
-//! The icons pelican draws: gpui-component's default set plus the few
+//! The icons Pelican draws: gpui-component's default set plus the few
 //! extra Lucide icons named here, embedded one by one rather than the whole
 //! catalog.
 
@@ -53,7 +53,7 @@ mod tests {
     use super::*;
     use gpui_kit_assets::IconName;
 
-    /// Every icon pelican uses must load, or it draws as nothing.
+    /// Every icon Pelican uses must load, or it draws as nothing.
     #[test]
     fn every_icon_used_is_embedded() {
         for name in [

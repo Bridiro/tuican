@@ -1,7 +1,7 @@
 <h1 align="center">telecan</h1>
 <p align="center">A machine's CAN adapters, for
 <a href="https://github.com/Bridiro/tuican">tuican</a> and
-<a href="https://github.com/Bridiro/tuican/tree/master/crates/pelican">pelican</a>
+<a href="https://github.com/Bridiro/tuican/tree/master/crates/pelican">Pelican</a>
 somewhere else.</p>
 
 Leave a Raspberry Pi next to the board with the adapter plugged in, run
@@ -17,10 +17,10 @@ it sees. So:
 - logs are written on your computer, sent and received frames alike;
 - if the network drops, the app reconnects and picks its periodic sends up again.
 
-pelican can open several of the Pi's interfaces at once, and the rules between
+Pelican can open several of the Pi's interfaces at once, and the rules between
 them run on the Pi: a frame mirrored from `can0` to `can1` never crosses the
 network. Only the messages the rules use are sent over, not your DBCs. A rule
-that also involves an interface on another machine runs in pelican, and tuican's
+that also involves an interface on another machine runs in Pelican, and tuican's
 always run in tuican; those react one network round trip later.
 
 ## Set up a Pi
@@ -44,7 +44,7 @@ Try it from a terminal first:
 It prints an address like `telecan://9f…64 hex digits…c2@192.168.1.20`. Paste
 that into the app:
 
-- **pelican**: *Channel* at the top, then *Add server*;
+- **Pelican**: *Channel* at the top, then *Add server*;
 - **tuican**: `F4`, then *add a server…*;
 - **command line**: `tuican --server telecan://…`, and afterwards just
   `tuican --server 192.168.1.20 --channel can0`. `tuican flash` takes both too.
@@ -87,7 +87,7 @@ the service (`sudo systemctl restart telecan`) and add the server again.
   if the network just died. A flash that is running is cancelled; the board
   stays in its bootloader and can be flashed again.
 - Every open interface is a connection of its own, as if each were a separate
-  app on the Pi; only the rules of one pelican join them. Two people can use two adapters, or one SocketCAN interface together.
+  app on the Pi; only the rules of one Pelican join them. Two people can use two adapters, or one SocketCAN interface together.
 - If the network is too slow for a busy bus, received frames are dropped, and
   the app says how many. Sending is not affected.
 - It logs to standard error; `journalctl -u telecan` under systemd. The key is

@@ -2123,7 +2123,7 @@ impl RulesView {
                     IconName::Server,
                     format!("Runs on {s}"),
                     format!(
-                        "All its channels are on {s}, so telecan runs it there and the network does not slow it down. It stops when pelican disconnects."
+                        "All its channels are on {s}, so telecan runs it there and the network does not slow it down. It stops when Pelican disconnects."
                     ),
                     false,
                 )

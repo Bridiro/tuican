@@ -101,7 +101,7 @@ then = [
 #   { action = "send", message = "MotorCommand", set = { enable = 1, speedLimit = { message = "MotorStatus", signal = "speed", scale = 0.5, offset = 100 } } },
 # ]
 #
-# In pelican, which has several channels open at once, `channel = "NAME"` next to
+# In Pelican, which has several channels open at once, `channel = "NAME"` next to
 # any `message` says which one it is on; without it, the first. `mirror` passes
 # the message that arrived on to another channel, changed by `set` if there is
 # one:

@@ -1,4 +1,4 @@
-//! What pelican remembers between runs: its channels (adapter, DBC files,
+//! What Pelican remembers between runs: its channels (adapter, DBC files,
 //! transmit list), the rules file, and the flash form. Its own file, so it
 //! never fights tuican's.
 
@@ -44,7 +44,7 @@ impl Default for ChannelSettings {
     }
 }
 
-/// The settings of a pelican that had one channel, all at the top level.
+/// The settings of a Pelican that had one channel, all at the top level.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct OneChannel {

@@ -2,7 +2,7 @@
 //!
 //! A [`Session`] holds the loaded DBC, the values we send, what was received,
 //! the periodic sends, the rules, the plotted series and a running flash, and
-//! it is the only thing that talks to the bus thread. tuican and pelican each
+//! it is the only thing that talks to the bus thread. tuican and Pelican each
 //! keep one and add their own cursors, panels and dialogs around it, so a rule
 //! or a cyclic send behaves the same in both.
 

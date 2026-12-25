@@ -1,4 +1,4 @@
-//! The CAN engine shared by tuican (terminal) and pelican (desktop).
+//! The CAN engine shared by tuican (terminal) and Pelican (desktop).
 //!
 //! One thread owns the adapter ([`bus`]); a front end owns everything else and
 //! talks to it only through [`bus::command::Command`] and [`bus::event::Event`].
