@@ -224,8 +224,8 @@ not survive; the previous version is kept beside it as `tuican.rules.toml.bak`.
 the receive table, opens a list of its signals to tick. `F9` shows the plot
 under the receive table. Signals are grouped by unit, one chart per unit,
 stacked, so volts and degrees each keep a real y axis while sharing a time
-axis. `+` and `-` step the window between 1 s and 2 min; history is kept for the
-longest window, so zooming out shows what already happened. Only received
+axis. `+` and `-` step the window between 1 s and 2 min; history is kept, so
+zooming out shows what already happened. Only received
 traffic is plotted.
 
 ## Logging and replay

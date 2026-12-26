@@ -838,7 +838,7 @@ fn link_text(c: &Channel) -> String {
 
 /// Every key, for the `?` dialog. Keep in sync with `bind_keys` and the
 /// README.
-pub const KEYS: [(&str, &str); 17] = [
+pub const KEYS: [(&str, &str); 18] = [
     ("⌘K", "Search or run a command"),
     ("⇧⌘K", "Channel: adapter, bit rate, DBC files"),
     ("⌘1 … ⌘4", "Traffic, Plot, Rules, Flash"),
@@ -853,6 +853,7 @@ pub const KEYS: [(&str, &str); 17] = [
     ("⌫", "Delete the selected rule"),
     ("⇧ click", "Several networks in a network filter"),
     ("⌘= ⌘-", "Shorter / longer plot window"),
+    ("← →", "Plot: back / forward in time"),
     ("Esc", "Clear the filter, close a dialog"),
     ("?", "These shortcuts"),
     ("⌘Q", "Quit"),

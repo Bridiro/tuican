@@ -47,6 +47,8 @@ actions!(
         ZoomOut,
         FocusFilter,
         TogglePause,
+        StepBack,
+        StepForward,
         SelectPrev,
         SelectNext,
         PickPrev,
@@ -152,6 +154,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", PickClose, Some("Picker > Input")),
         KeyBinding::new(primary!("="), ZoomIn, Some("Plot")),
         KeyBinding::new(primary!("-"), ZoomOut, Some("Plot")),
+        KeyBinding::new("left", StepBack, Some("Plot")),
+        KeyBinding::new("right", StepForward, Some("Plot")),
     ]);
 }
 

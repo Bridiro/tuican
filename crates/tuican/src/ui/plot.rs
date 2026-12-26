@@ -61,7 +61,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
         }
     }
     let rows = Layout::vertical(vec![Constraint::Fill(1); groups.len()]).split(inner);
-    let now = Instant::now();
+    let now = app.session.plot.secs(Instant::now());
     let last = groups.len() - 1;
     for (g, (unit, list)) in groups.into_iter().enumerate() {
         chart(f, rows[g], unit, &list, now, window, g == last);
@@ -73,7 +73,7 @@ fn chart(
     area: Rect,
     unit: &str,
     series: &[(usize, &Series)],
-    now: Instant,
+    now: f64,
     window: f64,
     x_labels: bool,
 ) {
@@ -81,11 +81,10 @@ fn chart(
     let points: Vec<Vec<(f64, f64)>> = series
         .iter()
         .map(|(_, s)| {
-            s.points
-                .iter()
-                .map(|(t, v)| (-now.duration_since(*t).as_secs_f64(), *v))
-                .filter(|(x, _)| *x >= -window)
-                .collect()
+            let line = s.points.line(now - window, now);
+            line.into_iter()
+                .map(|(t, v)| (t - now, v))
+                .collect::<Vec<_>>()
         })
         .collect();
 

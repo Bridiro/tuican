@@ -1861,7 +1861,7 @@ pub fn new_rule(name: impl Into<String>) -> Rule {
     }
 }
 
-fn raw_of(sig: &SignalDef, value: f64) -> f64 {
+pub fn raw_of(sig: &SignalDef, value: f64) -> f64 {
     ((value - sig.offset) / sig.factor).round()
 }
 

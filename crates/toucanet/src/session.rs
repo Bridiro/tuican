@@ -187,6 +187,7 @@ impl Session {
         match event {
             Event::Rx(frame, at) => {
                 self.rx.record(&frame, at, &self.db);
+                self.plot.heard(at);
                 if !self.plot.series.is_empty()
                     && let Some(row) = self.rx.get(crate::canid::key(frame.id))
                 {
@@ -231,13 +232,16 @@ impl Session {
                     format!("connected to {who}")
                 };
                 self.last_error = None;
+                let replaying = matches!(spec, TransportSpec::Replay { .. });
                 self.spec = Some(spec);
                 // A resumed link kept its periodic sends; a fresh one did not.
                 if !resumed {
+                    self.plot.restart(replaying, Instant::now());
                     self.cyclic.clear();
                 }
             }
             Event::ConnectFailed(e) => {
+                self.plot.restart(false, Instant::now());
                 self.link = Link::Down;
                 self.link_label = "not connected".into();
                 self.last_error = Some(e.clone());
@@ -249,6 +253,7 @@ impl Session {
                     self.link_label = "link lost, reconnecting".into();
                     self.status = "link lost, retrying. Periodic sends held".into();
                 } else {
+                    self.plot.restart(false, Instant::now());
                     self.link = Link::Down;
                     self.link_label = "not connected".into();
                     self.cyclic.clear();

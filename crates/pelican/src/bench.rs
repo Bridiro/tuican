@@ -14,10 +14,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
-use gpui::{Context, EventEmitter, Hsla, Task};
+use gpui::{AppContext, Context, EventEmitter, Hsla, Task};
 use toucanet::bus::command::Command;
 use toucanet::bus::event::Event;
 use toucanet::dbc::Database;
+use toucanet::plot;
 use toucanet::rules::host::Shared;
 use toucanet::rules::{Do, EVERY, Rule, load, save, ship};
 use toucanet::session::{Link, Session};
@@ -62,6 +63,8 @@ pub struct Channel {
     rate_mark: (u64, u64, Instant),
     /// The status line and error last passed on.
     said: (String, Option<String>),
+    /// The recording being replayed is being read for the plot.
+    reading: bool,
 }
 
 /// A rule and who it is, whatever is edited or moved.
@@ -136,6 +139,7 @@ impl Channel {
             events,
             rate_mark: (0, 0, Instant::now()),
             said: ("ready".into(), None),
+            reading: false,
         }
     }
 
@@ -387,6 +391,7 @@ impl Bench {
         if links {
             self.deploy();
         }
+        self.read_ahead(cx);
         let several = self.several();
         for c in &mut self.channels {
             let s = &c.session;
@@ -419,6 +424,48 @@ impl Bench {
             _ => {}
         }
         cx.notify();
+    }
+
+    /// Look plotted signals up in the recordings being replayed, so the plot
+    /// knows what is still to come.
+    fn read_ahead(&mut self, cx: &mut Context<Self>) {
+        for c in self.channels.iter_mut().filter(|c| !c.reading) {
+            let (wanted, share) = (c.session.plot.unread(), c.session.plot.share());
+            let Some(TransportSpec::Replay { path }) = &c.session.spec else {
+                continue;
+            };
+            if wanted.is_empty() {
+                continue;
+            }
+            c.reading = true;
+            let (id, path, db) = (c.id, path.clone(), c.session.db.clone());
+            let start = c.session.plot.recording.and_then(|r| r.start);
+            let scan = cx.background_spawn(async move { plot::scan(&path, &db, &wanted, share) });
+            cx.spawn(async move |this, cx| {
+                let found = scan.await;
+                this.update(cx, |this, cx| {
+                    let Some(c) = this.channel_mut(id) else {
+                        return;
+                    };
+                    c.reading = false;
+                    let plot = &mut c.session.plot;
+                    // Another replay may have started since.
+                    if plot.recording.and_then(|r| r.start) != start {
+                        return;
+                    }
+                    match found {
+                        Ok(found) => plot.fill(found),
+                        Err(e) => {
+                            plot.restart(false, Instant::now());
+                            cx.emit(BenchEvent::Failed(format!("reading the recording: {e}")));
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
     }
 
     fn on_event(&mut self, i: usize, event: Event) {

@@ -22,7 +22,12 @@ rules files and candump logs work the same in both. It is built with
   switches, dropdowns and sliders, clamped to their range, with Send once (⌘↩)
   or Repeat every N ms. A raw frame line sends anything (`7E1 02 10 03`).
 - **Plot**: pick signals from the list, one chart per unit over 5 to 60 s;
-  hover to read every line at that moment, pause to look closer.
+  hover to read every line at that moment, pause to look closer. Signals with
+  named values and no unit are strips of labelled boxes, one per state. Drag the
+  timeline underneath to go back to when a signal was first plotted; for a
+  replay it covers the whole recording, so also what has not played yet. A
+  channel's plot keeps up to four million points (about 64 MB): steady values
+  take none, and past that the oldest are thinned to their extremes.
 - **Rules**: see [below](#rules).
 - **Flash**: OpenBLT over CAN or CAN FD with BootCommander's options; ids typed
   or picked from the DBC, phases and a log beside the form.
@@ -116,6 +121,7 @@ Pelican runs on macOS and Linux.
 | ⌫ | delete the selected rule (rules page) |
 | ⇧ click | several networks in a network filter |
 | ⌘= / ⌘- | shorter / longer plot window (plot page) |
+| ← / → | back / forward in time (plot page) |
 | esc | clear the filter, close a dialog |
 | ? or ⌘/ | all shortcuts |
 
