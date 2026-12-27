@@ -55,7 +55,7 @@ fn logs() -> Vec<Candidate> {
 /// One row per CAN channel, so a two-channel adapter offers both, and two
 /// instances can each take one.
 fn gs_usb_devices(bitrate: u32) -> Vec<Candidate> {
-    let Ok(devices) = rusb::devices() else {
+    let Ok(devices) = gs_usb::usb_devices() else {
         return Vec::new();
     };
     let mut out = Vec::new();

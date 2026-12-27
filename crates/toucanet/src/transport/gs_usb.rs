@@ -13,6 +13,7 @@
 //! shares the other channels over a Unix socket (see [`super::share`]); a
 //! second instance asking for another channel becomes a client of the first.
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use rusb::{DeviceHandle, GlobalContext};
@@ -298,7 +299,7 @@ impl GsUsb {
         // A board that has just been reset comes back at a different address,
         // and the old one may since have been handed to something else, so
         // neither "the same slot" nor "the same ids" is sufficient alone.
-        let devices = rusb::devices().map_err(usb_err)?;
+        let devices = usb_devices().map_err(usb_err)?;
         let matching: Vec<_> = devices
             .iter()
             .filter(|d| {
@@ -641,6 +642,17 @@ fn parse_host_frame(b: &[u8]) -> Option<(u8, Frame)> {
             brs: flags & FLAG_BRS != 0,
         },
     ))
+}
+
+/// Every USB device. rusb's shared context panics where USB does not work at
+/// all (a container, some virtual machines), so try one that reports it first.
+pub fn usb_devices() -> rusb::Result<rusb::DeviceList<GlobalContext>> {
+    static WORKS: OnceLock<()> = OnceLock::new();
+    if WORKS.get().is_none() {
+        rusb::Context::new()?;
+        WORKS.get_or_init(|| ());
+    }
+    rusb::devices()
 }
 
 fn usb_err(e: rusb::Error) -> TransportError {
