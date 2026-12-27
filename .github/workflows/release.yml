@@ -140,8 +140,10 @@ jobs:
           include: ${{ matrix.extra }}
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      # The same binary as a double-clickable app with its icon. Unsigned:
-      # the first launch needs right-click > Open.
+      # The same binary as a double-clickable app with its icon. Signed as a
+      # whole, without an Apple identity: the linker signs the bare binary only,
+      # and macOS calls a downloaded bundle like that damaged. The first launch
+      # still needs allowing by hand (see the Pelican README).
       - name: Pelican.app
         if: matrix.bin == 'pelican' && runner.os == 'macOS'
         env:
@@ -156,6 +158,8 @@ jobs:
             sips -z $((s*2)) $((s*2)) crates/pelican/assets/icon.png --out pelican.iconset/icon_${s}x${s}@2x.png
           done
           iconutil -c icns pelican.iconset -o $app/Contents/Resources/pelican.icns
+          codesign --force --sign - $app
+          codesign --verify --deep --strict $app
           zip=pelican-$GITHUB_REF_NAME-${{ matrix.target }}.app.zip
           ditto -c -k --keepParent $app $zip
           gh release upload "$GITHUB_REF_NAME" $zip

@@ -76,8 +76,15 @@ between them: each would send the other's frames back forever.
 
 ## Install
 
-Releases carry `Pelican.app` for macOS (unsigned: the first time, right-click
-it and choose Open) and an x86_64 Linux build with a desktop entry and icon:
+Releases carry `Pelican.app` for macOS and an x86_64 Linux build. The app is not
+notarized by Apple, so macOS stops it the first time: open it once, then choose
+Open Anyway in System Settings > Privacy & Security. Or clear the download flag:
+
+```
+xattr -dr com.apple.quarantine /Applications/Pelican.app
+```
+
+On Linux, the archive has a desktop entry and icon too:
 
 ```
 tar xf pelican-*-x86_64-unknown-linux-gnu.tar.gz
