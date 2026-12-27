@@ -19,7 +19,7 @@ DBCs, rules files and logs work the same in both apps.
 
 ## Install
 
-Prebuilt binaries for macOS (Apple silicon and Intel), Linux x86_64 and 64-bit
+Prebuilt binaries for macOS (Apple silicon), Linux x86_64 and 64-bit
 Raspberry Pi are on the [releases page](https://github.com/Bridiro/tuican/releases).
 Unpack, and put `tuican` somewhere on your `PATH`. The Linux ones need nothing
 installed beyond libc. On macOS, a binary downloaded through a browser is

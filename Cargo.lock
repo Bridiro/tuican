@@ -5214,7 +5214,7 @@ dependencies = [
 
 [[package]]
 name = "pelican"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -7210,7 +7210,7 @@ dependencies = [
 
 [[package]]
 name = "telecan"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -7612,7 +7612,7 @@ checksum = "7d56353a2a665ad0f41a421187180aab746c8c325620617ad883a99a1cbe66d2"
 
 [[package]]
 name = "toucanet"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "can-dbc",
@@ -7778,7 +7778,7 @@ dependencies = [
 
 [[package]]
 name = "tuican"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
