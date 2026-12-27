@@ -113,7 +113,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         if: matrix.build-tool == 'cargo-zigbuild'
         with:
-          tool: cargo-zigbuild@0.23.4
+          tool: cargo-zigbuild@0.25.1
 
       - name: Desktop libraries gpui builds against
         if: matrix.bin == 'pelican' && runner.os == 'Linux'

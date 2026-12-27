@@ -102,7 +102,7 @@ jobs:
           version: 0.15.2
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-zigbuild@0.23.4
+          tool: cargo-zigbuild@0.25.1
 
       # No udev: libusb is linked statically and the binary then needs nothing
       # installed on the board beyond libc. See the README.
