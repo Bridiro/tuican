@@ -89,11 +89,34 @@ then = [
 # ]
 # then = [{ action = "send", message = "MotorCommand" }]
 #
+# `on` starts a rule each time a message arrives, instead of when a value
+# becomes true; `all` and `any` then only let it through or not. `message = "*"`
+# is every message. A value to send can be taken from another signal, times
+# `scale` plus `offset`, and `set = {}` gives several at once:
+#
+# [[rule]]
+# name = "follow the motor"
+# on = [{ message = "MotorStatus" }]
+# then = [
+#   { action = "send", message = "MotorCommand", set = { enable = 1, speedLimit = { message = "MotorStatus", signal = "speed", scale = 0.5, offset = 100 } } },
+# ]
+#
+# In Pelican, which has several channels open at once, `channel = "NAME"` next to
+# any `message` says which one it is on; without it, the first. `mirror` passes
+# the message that arrived on to another channel, changed by `set` if there is
+# one:
+#
+# [[rule]]
+# name = "battery to the dash"
+# on = [{ channel = "Powertrain", message = "BatteryStatus" }]
+# then = [{ action = "mirror", channel = "Dash" }]
+#
 # Operators: eq, ne, lt, le, gt, ge, changed.
-# Actions:   set (message, signal, value)
-#            send (message)
-#            cyclic (message, period_ms)
+# Actions:   set (message, signal and value, or set)
+#            send (message, set)
+#            cyclic (message, period_ms, set)
 #            stop (message)
+#            mirror (channel, set)
 #
 # Names are checked against the loaded DBC when the file loads. Anything the
 # DBC does not define is flagged in the rules panel rather than silently never

@@ -6,9 +6,20 @@
 
 ![tuican showing the message list, signal editor and live receive table](assets/screenshot.svg)
 
+tuican has siblings in this repository, built on the same engine:
+
+| | crate | what it is |
+|---|---|---|
+| <img src="assets/logo.png" width="32" alt=""> | [`tuican`](crates/tuican) | this terminal bench |
+| <img src="assets/pelican.png" width="32" alt=""> | [`pelican`](crates/pelican) | the same bench as a desktop app: several channels at once, plots, and a visual editor for rules |
+| <img src="assets/toucanet.png" width="32" alt=""> | [`toucanet`](crates/toucanet) | the engine both use: adapters, DBC, rules, logging, replay, OpenBLT flashing |
+| | [`telecan`](crates/telecan) | a server that lends a machine's adapters to tuican and Pelican over the network, encrypted; made for a Raspberry Pi next to the board |
+
+DBCs, rules files and logs work the same in both apps.
+
 ## Install
 
-Prebuilt binaries for macOS (Apple silicon and Intel), Linux x86_64 and 64-bit
+Prebuilt binaries for macOS (Apple silicon), Linux x86_64 and 64-bit
 Raspberry Pi are on the [releases page](https://github.com/Bridiro/tuican/releases).
 Unpack, and put `tuican` somewhere on your `PATH`. The Linux ones need nothing
 installed beyond libc. On macOS, a binary downloaded through a browser is
@@ -33,7 +44,7 @@ Or from a clone:
 ```
 git clone https://github.com/Bridiro/tuican
 cd tuican
-cargo install --path .
+cargo install --path crates/tuican
 ```
 
 If libusb-1.0 development files are installed, tuican links them. If not,
@@ -49,7 +60,7 @@ as the C cross-compiler for libusb:
 ```
 cargo install cargo-zigbuild
 rustup target add aarch64-unknown-linux-gnu
-cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31 \
+cargo zigbuild -p tuican --release --target aarch64-unknown-linux-gnu.2.31 \
     --no-default-features --features vendored-libusb
 ```
 
@@ -115,7 +126,7 @@ to the terminal size, including stacking the panes when the window is narrow.
 | `a` / `e` | write a new rule / edit the selected one |
 | `F2` | mouse capture on/off (off restores terminal text selection) |
 | `F3` | load a different DBC, without dropping the link |
-| `F4` | connect to a different interface |
+| `F4` | connect to a different interface, or one on a telecan server (`d` there forgets a server) |
 | `F5` | cyclic panel: everything going out, with periods and counts |
 | `F6` | rules panel |
 | `F7` | reload the rules file |
@@ -173,9 +184,26 @@ give a graph of reactions rather than a chain, and a cycle in that graph is
 detected and reported instead of spinning.
 
 Operators are `eq`, `ne`, `lt`, `le`, `gt`, `ge` and `changed`. Actions are
-`set`, `send`, `cyclic` and `stop`. Every message and signal name is checked
+`set`, `send`, `cyclic`, `stop` and `mirror`. Every message and signal name is checked
 against the loaded DBC when the file loads, and anything the DBC does not define
 is flagged in the rules panel rather than silently never matching.
+
+A rule can also start each time a message arrives, and what it sends can be
+taken from what it received, times a scale plus an offset:
+
+```toml
+[[rule]]
+name = "speed to the dash"
+on = [{ message = "MotorStatus" }]
+then = [
+  { action = "send", message = "DashSpeed", set = { speed = { message = "MotorStatus", signal = "speed", scale = 0.05 } } },
+]
+```
+
+[Pelican](crates/pelican) opens several channels at once. There, `channel =
+"Dash"` beside any `message` says which network it is on, and `mirror` passes a
+message on to another one. tuican has one channel, so it flags rules that name
+another.
 
 Put the file next to your DBC as `tuican.rules.toml` and tuican finds it, or
 pass `--rules FILE`. `F6` shows the panel, `enter` toggles a rule, `F7` reloads
@@ -196,8 +224,8 @@ not survive; the previous version is kept beside it as `tuican.rules.toml.bak`.
 the receive table, opens a list of its signals to tick. `F9` shows the plot
 under the receive table. Signals are grouped by unit, one chart per unit,
 stacked, so volts and degrees each keep a real y axis while sharing a time
-axis. `+` and `-` step the window between 1 s and 2 min; history is kept for the
-longest window, so zooming out shows what already happened. Only received
+axis. `+` and `-` step the window between 1 s and 2 min; history is kept, so
+zooming out shows what already happened. Only received
 traffic is plotted.
 
 ## Logging and replay
@@ -283,6 +311,26 @@ One is live at a time, and `F4` switches without restarting.
 
 On Linux, `tuican --print-udev-rule` prints the rule that fixes the usual
 permission error on USB adapters.
+
+### On another machine
+
+Run [telecan](crates/telecan) on the machine that has the adapter and choose
+`add a server…` in the interface picker, pasting the address telecan prints. The
+server is then listed with your own interfaces, and choosing it lists what it
+has. Everything works as with a local adapter, and periodic sends and flashing
+are timed over there, so the network does not disturb them. In tuican, rules run
+here, so they react a network round trip later; Pelican runs them at the server.
+From the command line:
+
+```
+tuican --server telecan://KEY@pi.example.org       # the first time
+tuican --server pi.example.org --channel can0
+tuican flash app.srec --server pi.example.org --channel can0
+```
+
+`--channel` is the interface's name, such as `can0` or `virtual`. The keys are
+kept in `toucanet/servers.toml` under your platform's config directory, which
+Pelican reads too.
 
 ### Several channels, several instances
 
